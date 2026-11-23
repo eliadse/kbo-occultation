@@ -231,7 +231,7 @@ nights:
         mag_B: 8.62
         mag_V: 8.62
         spectral_type: B8
-        good_time: [3, 350]
+        good_time: [13, 220]
         notes: null
         simbad_id: HD 170263 # SIMBAD
       HD176914:
@@ -264,7 +264,7 @@ nights:
         mag_B: 7.48
         mag_V: 7.59
         spectral_type: B5
-        good_time: [215, 290]
+        good_time: [212, 288]
         notes: null
         simbad_id: HD 196243 # SIMBAD
       HD199102:

@@ -141,7 +141,9 @@ channel plus `t0`/`dt`/`n`.
 3. **Add the manual information (optional).** Edit the night in the log: `good_time`
    windows (`null` = use the whole run), `elog_notes`, `notes`, `optical_filter`
    if a filter was mounted, and `exclude` to leave a problematic night or run out of
-   the analysis ([below](#excluding-a-night-or-observation)).
+   the analysis ([below](#excluding-a-night-or-observation)). Changing `good_time` of a
+   night that already has noise profiles needs them measured again
+   ([Minimum detectable size](#minimum-detectable-size)).
 
 4. **Measure.** `kbo-night snr 2026-10-20` gives the SNR table (next section).
    `kbo-night list` shows every night's status.
@@ -592,6 +594,23 @@ curves = ms.rate_curves("outputs/noise_removal/real_candidates.csv", log, ms.csv
 table = ms.min_size_table(ms.generic_targets(), profiles, cfg, curves, focus_gains=(1.0, 2.0))
 ms.summarize(table)
 ```
+
+**After changing good-time windows.** The noise profiles are measured on the good-time window of each run and cached in
+`outputs/min_size/profiles_<nights>.npz`. The file name holds only the nights, so `load_or_measure_profiles` keeps loading
+the old file after `good_time` is edited in `observation_log.yaml`. Refresh it in one of two ways:
+
+- delete the file(s) (`rm outputs/min_size/profiles_*.npz`): the next script, or `notebooks/synthetic_upper_limits.ipynb`
+  with `MEASURE_PROFILES = True`, measures them again (slow: it loads the light curves) and saves them under the same name;
+- force a new measurement into the same file:
+
+  ```python
+  ms.load_or_measure_profiles(log, ["2026-03-08", "2026-08-19"], ms.MinSizeConfig(),
+                              path="outputs/min_size/profiles_2026-03-08_2026-08-19.npz", force=True, progress=print)
+  ```
+
+What was built on the old profiles is not refreshed with them: delete the cached injections of the notebook
+(`outputs/notebooks/synthetic_upper_limits/trials/`) too, and regenerate `real_candidates.csv`
+(`min_size_calibration.py` stops and says so when its live time no longer matches the log).
 
 Limitations: the thresholds are extrapolated beyond ≈ 1 telescope-hour of candidates, three nights only (two with three
 channels, short good-time windows), the stars' true radii are assumed (constant surface brightness), and nothing here
