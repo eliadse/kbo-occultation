@@ -559,11 +559,18 @@ class Instrument():
             return self.total_transmission_filter(wavelength)
         return self.total_transmission(wavelength)
 
-    def response_band(self, threshold=0.01, margin_nm=10.0, n_lambda=60):
+    def response_band(self, threshold=0.01, margin_nm=10.0, n_lambda=20):
         """
         Auto-detect the useful wavelength range for an instrument+filter
         combo (where its total throughput is above `threshold` of its peak),
         instead of guessing a bandpass by hand.
+
+        n_lambda = 20 is enough for stars of a few hundredths of a mas: the
+        stellar disk smooths the fringes more than the wavelength sampling
+        does (against 120 wavelengths, B = 7-9 stars: expected SNR within
+        0.03 %, pattern within 1.5 % of the depth). It is NOT enough for a
+        point source, whose far fringes alias (up to ~20 % of the depth at
+        R = 30 m): pass n_lambda >= 60 there.
         """
         wl = self.default_wavelengths.astype(float)
         resp = self.response(wl)

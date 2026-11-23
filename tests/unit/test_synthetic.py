@@ -114,6 +114,47 @@ def test_reference_runs_pick_the_median_excess_and_coloured_runs_carry_it(cfg):
         sy.synthetic_runs([8.0], cfg, noise="coloured", n_runs=1)
 
 
+def test_best_reference_takes_the_quietest_profile_of_each_channel_in_the_scaling_units(cfg):
+    def profile(obs, ch, level, sf=1.0, live_s=100.0):
+        p = sy.synthetic_profile("n", obs, ch, 8.0, cfg)
+        p.S_excess = level * 1e-4 / np.maximum(p.freq, 0.1) ** 2
+        p.star_fraction_model, p.live_s = sf, live_s
+        return p
+
+    profiles = [profile("star0", "A", 1.0), profile("star0", "B", 5.0), profile("star0", "C", 3.0),
+                profile("star1", "A", 2.0), profile("star1", "B", 1.0), profile("star1", "C", 3.0, sf=0.5),
+                profile("short", "A", 0.1, live_s=10.0)]
+    best = sy.reference_runs(profiles, "best")[0]
+    assert {ch: p.observation for ch, p in best.items()} == {"A": "short", "B": "star1", "C": "star0"}
+    best = sy.reference_runs(profiles, "best", min_live_s=60.0)[0]
+    assert best["A"].observation == "star0"
+    total = sy.reference_runs(profiles, "best", scaling="total", min_live_s=60.0)[0]
+    assert total["C"].observation == "star1"                     # same star-unit excess, smaller star fraction
+    assert [g["A"].observation for g in sy.reference_runs(profiles, "all", min_live_s=60.0)] == ["star1", "star0"]
+    with pytest.raises(ValueError):
+        sy.reference_runs(profiles, "best", min_live_s=1e3)
+    with pytest.raises(ValueError):
+        sy.reference_runs(profiles, "best", scaling="photons")
+
+
+def test_total_scaling_rescales_the_reference_excess_from_its_star_fraction_to_the_target(cfg):
+    ref = sy.synthetic_profile("n", "ref", "A", 7.0, cfg, reference=None)
+    ref.S_excess = 1e-4 / np.maximum(ref.freq, 0.1) ** 2
+    ref.star_fraction_model = ms._star_fraction(ms.model_budget(ref, 7.0, 10000.0))
+    total = ms.MinSizeConfig(time_resolved=False, excess_scaling="total")
+
+    def excess(mag, c):
+        p = sy.synthetic_profile("synthetic", "x", "A", mag, c, noise="coloured", reference=ref)
+        star = ms.TargetStar("x", mag, 0.03, 10000.0)
+        return ms.noise_psd(p, star, c) - ms.noise_psd(p, star, c, theory_only=True)
+
+    p = sy.synthetic_profile("synthetic", "x", "A", 7.0, total, noise="coloured", reference=ref)
+    assert p.star_fraction_model == ref.star_fraction_model and p.star_fraction == 1.0
+    np.testing.assert_allclose(excess(7.0, total), ref.S_excess, rtol=1e-12)          # its own star: unchanged
+    np.testing.assert_allclose(excess(9.0, cfg), ref.S_excess, rtol=1e-12)            # "star": any B
+    assert np.all(excess(9.0, total)[1:] > 1.05 * ref.S_excess[1:])                   # fainter: more NSB, more excess
+
+
 def test_rate_curves_from_candidates_pool_hours_and_counts():
     calib = pd.DataFrame([{"night": "n", "observation": f"o{i}", "correction": "raw", "sf_mode": sf, "channel": ch,
                            "live_s": 1800.0} for i in range(2) for sf in ("measured", "model") for ch in "AB"])

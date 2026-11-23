@@ -9,7 +9,8 @@ Noise models (``synthetic_profile``), all in star units (fractional noise of the
 - ``white``: the white level of ``Instrument.noise_budget`` of the star in the conditions of a reference run
   (airmass, throughput, PSF), or a given SNR (``snr`` per ``snr_dt_s``);
 - ``coloured``: the same white level plus the measured excess PSD of the reference run, i.e. exactly the PSD that
-  ``min_size.noise_psd`` assumes for the prediction.
+  ``min_size.noise_psd`` assumes for the prediction. The excess follows ``MinSizeConfig.excess_scaling`` from the
+  reference's star to the target's; ``reference_runs(mode="best")`` takes the quietest profile of each channel.
 
 The noise is stationary, Gaussian and independent between channels, so a prediction that is right for these
 assumptions gives an SNR scale of 1 against it; whatever differs from 1 comes from the search itself (template bank,
@@ -65,28 +66,52 @@ def _band_excess(profile: NoiseProfile, band_hz: Tuple[float, float] = SIGNAL_BA
     return _trapz(profile.S_excess[sel], profile.freq[sel]) if sel.sum() > 1 else 0.0
 
 
-def reference_runs(profiles: Sequence[NoiseProfile], mode: str = "median", channels: Sequence[str] = ("A", "B", "C")
-                   ) -> List[Dict[str, NoiseProfile]]:
+def _ranked_excess(profile: NoiseProfile, scaling: str = "star") -> float:
+    # in-band excess in the units that ``scaling`` keeps fixed (min_size.noise_psd): star units for "star",
+    # total-signal units (star + NSB, star fraction of the noise model) for "total"
+    if scaling == "star":
+        return _band_excess(profile)
+    if scaling == "total":
+        return _band_excess(profile) * profile.star_fraction_model ** 2
+    raise ValueError(f"unknown excess_scaling {scaling!r}")
+
+
+def reference_runs(profiles: Sequence[NoiseProfile], mode: str = "median", channels: Sequence[str] = ("A", "B", "C"),
+                   *, scaling: str = "star", min_live_s: float = 0.0) -> List[Dict[str, NoiseProfile]]:
     """
-    Real runs whose conditions (and, for coloured noise, excess PSD) the synthetic runs copy: [{channel: profile}] of
-    the runs that have every channel in ``channels``. ``mode``: ``median`` (the run with the median in-band excess,
-    summed over channels), ``all`` (every complete run, by in-band excess) or ``NIGHT/OBSERVATION``.
+    Real runs whose conditions (and, for coloured noise, excess PSD) the synthetic runs copy: [{channel: profile}].
+    ``mode``: ``median`` (the complete run, i.e. with every channel in ``channels``, of median in-band excess summed
+    over channels), ``all`` (every complete run, by in-band excess), ``best`` (one reference made of the profile of
+    lowest in-band excess of each channel, possibly from different runs) or ``NIGHT/OBSERVATION``. The excess is
+    ranked in the units that the ``scaling`` (``MinSizeConfig.excess_scaling``) keeps fixed, so that the order holds
+    at any target magnitude. ``min_live_s``: profiles of shorter runs are not candidates (not for NIGHT/OBSERVATION).
     """
     by_run: Dict[Tuple[str, str], Dict[str, NoiseProfile]] = {}
     for p in profiles:
         by_run.setdefault((p.night, p.observation), {})[p.channel] = p
-    complete = {k: g for k, g in by_run.items() if all(ch in g for ch in channels)}
+    if mode not in ("median", "all", "best"):
+        key = tuple(mode.split("/", 1))
+        group = by_run.get(key, {})
+        if not all(ch in group for ch in channels):
+            complete = sorted("/".join(k) for k, g in by_run.items() if all(ch in g for ch in channels))
+            raise ValueError(f"reference run {mode!r} not among {complete}")
+        return [group]
+    long_enough = {k: {ch: p for ch, p in g.items() if p.live_s >= min_live_s} for k, g in by_run.items()}
+    if mode == "best":
+        best = {}
+        for ch in channels:
+            cands = [g[ch] for g in long_enough.values() if ch in g]
+            if not cands:
+                raise ValueError(f"no profile of channel {ch!r} with live_s >= {min_live_s:g} s")
+            best[ch] = min(cands, key=lambda p: _ranked_excess(p, scaling))
+        return [best]
+    complete = {k: g for k, g in long_enough.items() if all(ch in g for ch in channels)}
     if not complete:
         raise ValueError(f"no run with all of the channels {list(channels)} among the noise profiles")
-    ranked = sorted(complete.items(), key=lambda kv: sum(_band_excess(kv[1][ch]) for ch in channels))
+    ranked = sorted(complete.items(), key=lambda kv: sum(_ranked_excess(kv[1][ch], scaling) for ch in channels))
     if mode == "median":
         return [ranked[len(ranked) // 2][1]]
-    if mode == "all":
-        return [g for _, g in ranked]
-    key = tuple(mode.split("/", 1))
-    if key not in complete:
-        raise ValueError(f"reference run {mode!r} not among {sorted('/'.join(k) for k in complete)}")
-    return [complete[key]]
+    return [g for _, g in ranked]
 
 
 def synthetic_profile(night: str, observation: str, channel: str, mag_B: float, cfg: MinSizeConfig, *,
@@ -97,7 +122,9 @@ def synthetic_profile(night: str, observation: str, channel: str, mag_B: float, 
     ``reference`` (a real profile), else the defaults (``cfg.airmass``, 1, 1, none). ``coloured`` takes the
     reference's excess PSD (required), ``white`` none. ``snr``: the photometric SNR of the star in bins of
     ``snr_dt_s`` seconds, which sets the white level (``NoiseProfile.white_sigma``) instead of the noise model.
-    The star fraction is 1: the noise is in star units, and the injection is not diluted.
+    The star fraction is 1: the noise is in star units, and the injection is not diluted (synthetic runs are
+    searched with ``sf_mode="measured"``). ``star_fraction_model`` is the reference's, so that
+    ``excess_scaling="total"`` rescales its excess from the reference's star fraction to the target's.
     """
     if noise not in ("white", "coloured"):
         raise ValueError(f"unknown noise model {noise!r} (white | coloured)")
@@ -116,7 +143,8 @@ def synthetic_profile(night: str, observation: str, channel: str, mag_B: float, 
         excess = np.zeros_like(freq)
     return NoiseProfile(
         night=night, observation=observation, channel=channel, telescope=tel.name, mag_B=float(mag_B),
-        teff_K=10000.0, dt=cfg.bin_dt_s, freq=freq, S_excess=excess, star_fraction=1.0, star_fraction_model=1.0,
+        teff_K=10000.0, dt=cfg.bin_dt_s, freq=freq, S_excess=excess, star_fraction=1.0,
+        star_fraction_model=float(reference.star_fraction_model) if reference else 1.0,
         sf_source="model", airmass=reference.airmass if reference else cfg.airmass,
         psf_containment=reference.psf_containment if reference else 1.0,
         throughput=reference.throughput if reference else 1.0, k_B=reference.k_B if reference else None,

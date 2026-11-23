@@ -45,6 +45,7 @@ class NumericalConfig:
     n_int: int = 40
     n_r_grid: int = 3000
     n_star_side: int = 32
+    n_threads: int = 8          # threads for the per-wavelength Fresnel profiles (scipy's jn releases the GIL); <= 1: serial
 
 standard_sampling = 262144 # 2**18
 standard_sample_duration = 2 #ns

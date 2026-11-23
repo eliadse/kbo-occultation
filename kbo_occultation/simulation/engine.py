@@ -1,5 +1,7 @@
 # kbo_occultation/simulation/engine.py
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 
 from .physics import (planck_photon, filter_transmission, fresnel_intensity_radial, AU_m, km_m, nm_m, mas_to_rad, fresnel_point_intensity)
@@ -199,6 +201,24 @@ class OccultationEngine:
         self.r_grid_m = np.linspace(0, self.r_max_m, self.numerics.n_r_grid)
         self._fresnel_cache = {}
 
+    def _per_wavelength(self, lambdas_m, r_m, R_m, D_m):
+        """
+        Point-source Fresnel intensity at radii ``r_m`` for each wavelength, in
+        the order of ``lambdas_m``. The wavelengths are independent and the
+        Bessel sums release the GIL, so they run on ``numerics.n_threads``
+        threads (same result as the serial loop, bit for bit).
+        """
+
+        def one(lam):
+            F = np.sqrt(lam * D_m / 2.0)
+            return fresnel_point_intensity(r_m / F, R_m / F, self.numerics.n_int)
+
+        n_threads = min(getattr(self.numerics, "n_threads", 1), len(lambdas_m))
+        if n_threads <= 1:
+            return [one(lam) for lam in lambdas_m]
+        with ThreadPoolExecutor(n_threads) as pool:
+            return list(pool.map(one, lambdas_m))
+
     def _get_fresnel_profiles(self, R_m, D_m):
         """
         Returns cached per-wavelength Fresnel profiles I(r), evaluated on
@@ -210,17 +230,7 @@ class OccultationEngine:
         if key in self._fresnel_cache:
             return self._fresnel_cache[key]
 
-        profiles = []
-
-        for lam in self.lambdas_nm * nm_m:
-            F = np.sqrt(lam * D_m / 2.0)
-            r = self.r_grid_m / F
-            rho = R_m / F
-            I_r = fresnel_point_intensity(r, rho, self.numerics.n_int)
-
-            profiles.append(I_r)
-
-        profiles = np.array(profiles)  # shape (n_lambda, n_r)
+        profiles = np.array(self._per_wavelength(self.lambdas_nm * nm_m, self.r_grid_m, R_m, D_m))  # (n_lambda, n_r)
 
         self._fresnel_cache[key] = profiles
 
@@ -287,14 +297,10 @@ class OccultationEngine:
             intensity = np.zeros(len(self.x_m))
 
             weight_floor = weight_rel_tol * self.weights.max()
-            for lam, w in zip(self.lambdas_nm * nm_m, self.weights):
-                if w < weight_floor:
-                    continue
-
-                F = np.sqrt(lam * D_m / 2.0)
-                r = r_obs / F
-                rho = R_m / F
-                intensity += w * fresnel_point_intensity(r, rho, self.numerics.n_int)
+            keep = self.weights >= weight_floor
+            for w, I_lam in zip(self.weights[keep],
+                                self._per_wavelength((self.lambdas_nm * nm_m)[keep], r_obs, R_m, D_m)):
+                intensity += w * I_lam
             return self.x_m, intensity
 
         # --- radial grid: extend the fixed grid if this call needs more
