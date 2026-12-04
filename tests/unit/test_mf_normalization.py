@@ -158,3 +158,30 @@ def test_sigma_path_gap_on_red_noise():
     # the empirical normalisation does not care which sigma path was used
     assert std[("auto", "empirical")] == pytest.approx(std[(1, "empirical")], rel=0.05)
     assert std[("auto", "empirical")] == pytest.approx(1.0, rel=0.2)
+
+
+def test_gaps_keep_the_template_aligned_with_the_event():
+    # An event with samples removed just after its centre (despike with fill="remove"): sliding over the
+    # concatenated samples would misalign the template on one side; the gap-filled grid keeps the peak.
+    from kbo_occultation.analysis.matched_filter import compute_baseline_and_sigma, sliding_matched_filter_snr
+
+    dt, t_event = 0.005, 60.0
+    rng = np.random.default_rng(4)
+    time = np.arange(0.0, 120.0, dt)
+    tt = np.arange(-0.4, 0.4, dt)
+    template = 1.0 - 0.05 * np.exp(-0.5 * (tt / 0.03) ** 2) + 0.02 * np.exp(-0.5 * ((np.abs(tt) - 0.09) / 0.02) ** 2)
+    signal = (1.0 + 0.01 * rng.standard_normal(len(time))) * np.interp(time - t_event, tt, template, left=1, right=1)
+    gap = (time > t_event + 0.01) & (time < t_event + 0.06)
+    results = {}
+    for name, keep in (("full", np.ones(len(time), bool)), ("gapped", ~gap)):
+        tk, sk = time[keep], signal[keep]
+        baseline, sigma = compute_baseline_and_sigma(tk, sk, 0.8)
+        mf = sliding_matched_filter_snr(tk, sk, tt, template, baseline=baseline, sigma=sigma)
+        i = int(np.argmax(mf.snr))
+        results[name] = (mf.snr[i], mf.time[i])
+        assert np.all(np.diff(mf.time) > 0) and len(mf.amp_sigma) == len(mf.snr)
+    (snr_full, t_full), (snr_gap, t_gap) = results["full"], results["gapped"]
+    assert abs(t_gap - t_event) <= 2 * dt and abs(t_full - t_event) <= dt
+    # the zero-filled samples carry no signal: at best the template energy kept (0.70 here) of the full SNR
+    kept = np.sum((template - 1)[~((tt > 0.01) & (tt < 0.06))] ** 2) / np.sum((template - 1) ** 2)
+    assert 0.9 * kept * snr_full < snr_gap <= 1.02 * snr_full

@@ -48,6 +48,7 @@ import pandas as pd
 
 from ..simulation.detectability import bin_average
 from ..simulation.physics import teff_from_spectral_type
+from ..simulation.instruments import instrument_for   # re-exported: it used to live here
 from ..observations.cc_reports import conditions_table
 from ..observations.dc_combine import (combine_lightcurve_with_dc, despike_lightcurve_with_dc,
                                        detrend_lightcurve_with_dc)
@@ -239,21 +240,6 @@ def measured_snr_table(log, nights=None, n_bins: Sequence[int] = N_BINS, nsb: Op
     return pd.DataFrame(rows).set_index(["night", "observation", "telescope", "n_bin"])
 
 
-_INSTRUMENTS = {}
-
-
-def instrument_for(telescope_name: str, extinction_k_B: Optional[float] = None):
-    """
-    The (cached) Instrument model of a telescope: LST for LST-*, MAGIC otherwise, at La Palma.
-    ``extinction_k_B`` (mag/airmass, e.g. the observation log's) rescales the MODTRAN extinction.
-    """
-    from ..simulation.instruments import Instrument
-
-    kind = "LST" if telescope_name.startswith("LST") else "MAGIC"
-    if kind not in _INSTRUMENTS:
-        _INSTRUMENTS[kind] = Instrument(kind, site="LaPalma")
-    _INSTRUMENTS[kind].set_extinction_k_B(extinction_k_B)
-    return _INSTRUMENTS[kind]
 
 
 def logged_psf_containment(instr, psf_mm) -> float:

@@ -225,3 +225,22 @@ def test_matched_search_uses_the_template_of_the_injected_radius_only(cfg):
     off = replace(ccfg, mimic=replace(ccfg.mimic, distance_au=30.0))                  # another shadow velocity than the injections
     with pytest.raises(ValueError):
         ms.calibrate_run(night, obs, group, cfg, off, "whitened", radii, matched=True)
+
+
+def test_generated_excess_has_the_profile_psd_after_binning():
+    from scipy.signal import welch
+
+    from kbo_occultation.analysis.min_size import FRAME_S
+    from kbo_occultation.analysis.synthetic import gaussian_noise
+
+    fs, n_bin = 1.0 / FRAME_S, 10
+    fsb = fs / n_bin
+    freq = np.linspace(0.0, fsb / 2.0, 2049)
+    white = 2.0 * 1e-2 ** 2 / fsb
+    excess = 20.0 * white * np.exp(-freq / 30.0)
+    x = gaussian_noise(2 ** 23, fs, white, freq, excess, np.random.default_rng(2), bin_samples=n_bin)
+    f, p = welch(x[:len(x) // n_bin * n_bin].reshape(-1, n_bin).mean(1), fs=fsb, nperseg=4096)
+    target = white + np.interp(f, freq, excess)
+    for lo, hi in ((1.0, 10.0), (20.0, 30.0), (45.0, 55.0), (75.0, 90.0)):
+        band = (f >= lo) & (f <= hi)
+        assert np.mean(p[band] / target[band]) == pytest.approx(1.0, abs=0.04)

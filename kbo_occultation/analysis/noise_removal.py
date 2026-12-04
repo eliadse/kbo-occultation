@@ -40,9 +40,10 @@ from ..observations.filtering import highpass_lightcurve
 from ..observations.photometry import LightCurve, good_time_lightcurve
 from ..simulation.kinematics import EARTH_SEMIMAJOR_AXIS_AU, shadow_velocity_opposition
 from .injection import inject_occultation
-from .mimic import (MimicConfig, _template_duration, bank_instrument, bin_lightcurve, search_lightcurve,
+from .mimic import (MimicConfig, _template_duration, bin_lightcurve, search_lightcurve,
                     search_templates, star_bank, star_mas_for)
 from .spectra import lightcurve_psd
+from ..simulation.instruments import instrument_for
 
 BUTTERWORTH_CUTOFFS_HZ = (0.3, 0.5, 1.0, 2.0, 3.0)
 DC_DETREND_WINDOWS_S = (2.0, 5.0, 10.0)
@@ -424,8 +425,8 @@ def run_comparison(log, nights=None, cfg: Optional[ComparisonConfig] = None, *,
             for ch in night.channels:
                 lc_full = obs.lightcurve(ch)
                 dc_key = night.telescope(ch).dc_key
-                templates_raw = star_bank(cfg.mimic, obs, v, bank_instrument(     # this star's size, this telescope's response
-                    night.telescope(ch).name, getattr(night, "optical_filter", None)))
+                templates_raw = star_bank(cfg.mimic, obs, v, instrument_for(     # this star's size, this telescope's response
+                    night.telescope(ch).name, filter_type=getattr(night, "optical_filter", None)))
                 methods = build_methods(lc_full, night.dc_report, dc_key, cfg.methods)
                 for name, m in methods.items():
                     say(f"{night.name} {obs.name} {ch} {name}: real search")

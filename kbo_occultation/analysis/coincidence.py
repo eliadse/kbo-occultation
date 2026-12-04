@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
-from ..config import ArrayConfig
+from ..config import COINCIDENCE_JITTER_S, ArrayConfig
 from ..simulation.kinematics import ShadowKinematics
 from .matched_filter import Candidate, MatchedFilterResult
 
@@ -78,14 +78,19 @@ class AccidentalRateResult:
     event_min_snr: np.ndarray = field(default_factory=lambda: np.zeros(0))
 
 
-def coincidence_tolerance_s(array: ArrayConfig, kinematics: ShadowKinematics,
-                            template_duration_s: float,
-                            template_allowance: float = 0.5) -> float:
+def coincidence_tolerance_s(array: ArrayConfig, kinematics: ShadowKinematics, *,
+                            timing_jitter_s: float = COINCIDENCE_JITTER_S) -> float:
     """
     Coincidence time window: the maximum shadow travel time between
-    telescopes plus an allowance for the matched-filter timing jitter
-    (a fraction of the template duration, which dominates in practice
-    -- ~100 m baselines contribute only milliseconds at ~25 km/s).
+    telescopes plus an allowance for the timing jitter of the per-telescope
+    candidates (``timing_jitter_s``, default config.COINCIDENCE_JITTER_S, measured
+    on real-data injections; ~100 m baselines contribute < 8 ms at ~25 km/s).
+
+    The allowance used to be half the template duration, i.e. of the span of
+    the simulated grid rather than of the event (0.4 s for the +-10 km
+    templates, against a measured jitter of tens of ms); it is now
+    keyword-only so that an old positional call fails instead of being read
+    as a jitter.
 
     If the shadow drift direction is unknown
     (kinematics.direction_enu is None), the full maximum baseline is
@@ -101,7 +106,7 @@ def coincidence_tolerance_s(array: ArrayConfig, kinematics: ShadowKinematics,
             abs(float(np.dot(array.baseline_enu_m(a, b), v_hat)))
             for i, a in enumerate(chans) for b in chans[i + 1:]
         )
-    return baseline_m / kinematics.v_rel_mps + template_allowance * template_duration_s
+    return baseline_m / kinematics.v_rel_mps + timing_jitter_s
 
 
 def match_coincidences(results: Sequence[TelescopeSearchResult], tolerance_s: float,
@@ -193,6 +198,22 @@ def _cluster_to_event(cluster, min_ntel: int,
     )
 
 
+def _slide_offsets(n_tel: int, live_time_s: float, min_shift_s: float, rng: np.random.Generator,
+                   max_tries: int = 10_000) -> np.ndarray:
+    """
+    Circular time offsets of ``n_tel`` telescopes (the first unshifted, the others uniform in
+    [0, live_time_s)), redrawn until every pair is at least ``min_shift_s`` apart on the circle.
+    """
+    pairs = np.triu_indices(n_tel, 1)
+    for _ in range(max_tries):
+        offsets = np.concatenate([[0.0], rng.uniform(0.0, live_time_s, n_tel - 1)])
+        gap = np.abs(offsets[:, None] - offsets[None, :])
+        if np.all(np.minimum(gap, live_time_s - gap)[pairs] >= min_shift_s):
+            return offsets
+    raise RuntimeError(f"no time slide of {n_tel} telescopes with every pair >= {min_shift_s} s apart "
+                       f"in {live_time_s} s after {max_tries} draws")
+
+
 def accidental_coincidence_rate(results: Sequence[TelescopeSearchResult],
                                 tolerance_s: float, live_time_s: float,
                                 n_shifts: int = 200, min_shift_s: float = 5.0,
@@ -206,6 +227,11 @@ def accidental_coincidence_rate(results: Sequence[TelescopeSearchResult],
     shifts >> tolerance_s, so the coincidences surviving in the shifted realizations
     sample the chance-alignment background of the actual candidate rates (the same
     technique used to background-estimate gravitational-wave coincidence searches).
+
+    Every *pair* of telescopes is at least ``min_shift_s`` apart on the circle
+    (``_slide_offsets``). Offsets j * delta, used before, only guaranteed that for
+    consecutive telescopes: with three, telescopes 0 and 2 were 2 delta mod
+    live_time apart, back at zero lag when delta ~ live_time / 2.
 
     Parameters
     ----------
@@ -221,6 +247,9 @@ def accidental_coincidence_rate(results: Sequence[TelescopeSearchResult],
     """
     if min_shift_s <= 2 * tolerance_s:
         raise ValueError("min_shift_s must be well above the coincidence tolerance")
+    if len(results) * min_shift_s > live_time_s:
+        raise ValueError(f"{len(results)} telescopes cannot be shifted >= {min_shift_s} s apart "
+                         f"within a live time of {live_time_s} s")
 
     all_times = [c.time_s for res in results for c in res.candidates]
     if t_start_s is None:
@@ -231,12 +260,10 @@ def accidental_coincidence_rate(results: Sequence[TelescopeSearchResult],
     min_snrs: List[float] = []
 
     for k in range(n_shifts):
-        delta = rng.uniform(min_shift_s, live_time_s - min_shift_s)
+        offsets = _slide_offsets(len(results), live_time_s, min_shift_s, rng)
         shifted = []
-        for j, res in enumerate(results):
-            # Telescope j gets offset j * delta (telescope 0 unshifted),
-            # wrapped circularly inside the observation window.
-            offset = j * delta
+        for res, offset in zip(results, offsets):
+            # Wrapped circularly inside the observation window.
             cands = [
                 Candidate(
                     time_s=t_start_s + (c.time_s - t_start_s + offset) % live_time_s,

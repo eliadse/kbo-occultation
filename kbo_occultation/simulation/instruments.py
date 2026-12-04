@@ -11,9 +11,9 @@ from astropy import units as u
 from scipy import interpolate
 
 from kbo_occultation import PACKAGE_DATA
+from ..stats import trapz
 from .physics import vega_photon_density, planck_photon, VEGA_B_MAGNITUDE, T_VEGA_K, nm_m
 
-_trapz = getattr(np, "trapezoid", None) or np.trapz  # np.trapz removed in NumPy 2.0
 
 # one fast-photometry frame: 2**18 samples x 2 ns
 FRAME_SAMPLES_DURATION_S = 262144 * 2e-9
@@ -28,6 +28,25 @@ RADIOMETER_K = 250e6 / 110e6
 # Centre of the MAGIC SII filter: the wavelength where MAGIC-LST.yml quotes the QE and the plexiglass + cones.
 SII_CENTRE_NM = 420.0
 REFLECTIVITY_REF_NM = 400.0   # wavelength of the yml mirror reflectivity
+
+
+@functools.lru_cache(maxsize=None)
+def _read_table(path, **read_kwargs):
+    """
+    ``astropy.io.ascii.read(path, **read_kwargs)``, read once per process: the reference files are fixed
+    package data, and re-reading them was ~80 % of the cost of a noise_budget. ``names`` is passed as a tuple
+    (hashable). The returned table is shared: read it, do not modify it.
+    """
+    if "names" in read_kwargs:
+        read_kwargs["names"] = list(read_kwargs["names"])
+    return ascii.read(path, **read_kwargs)
+
+
+def _reference_curve(filename):
+    """(wavelength, value) columns of an iact_reference_values file (comma separated, one header line)."""
+    data = _read_table("{}/{}".format(reference_files_path, filename),
+                       data_start=1, guess=False, delimiter=',', format='no_header')
+    return data['col1'], data['col2']
 
 
 @functools.lru_cache(maxsize=None)
@@ -124,8 +143,7 @@ def combine_responses(*responses):
 def filter_curve(name, wavelength):
     """Transmission [0-1] of data/optical_filters/optical_filter_<name>.txt (in %) on `wavelength` [nm]."""
     # The guess=True addition let's us use any filter file
-    data = ascii.read("{}/optical_filters/optical_filter_{}.txt".format(PACKAGE_DATA, name),
-                    guess=True)
+    data = _read_table("{}/optical_filters/optical_filter_{}.txt".format(PACKAGE_DATA, name), guess=True)
     f = interpolate.interp1d(data['col1'], data['col2'])
     result = np.zeros_like(wavelength, dtype=float)
     mask = np.logical_and(wavelength >= np.min(data['col1']), wavelength <= np.max(data['col1']))
@@ -391,11 +409,10 @@ class Instrument():
         if wavelength is None:
             wavelength = self.default_wavelengths
         # Interpolate mirror reflectivity for a given IACT:
-        data = ascii.read("{}/{}".format(reference_files_path, self.mirror_reflectivity_per_telescope[self.telescope_type]),
-                        data_start=1, guess=False, delimiter=',', format='no_header')
-        f = interpolate.interp1d(data['col1'], data['col2'])
+        lam, value = _reference_curve(self.mirror_reflectivity_per_telescope[self.telescope_type])
+        f = interpolate.interp1d(lam, value)
         result = np.zeros_like(wavelength, dtype=float)
-        mask = np.logical_and(wavelength >= np.min(data['col1']), wavelength <= np.max(data['col1']))
+        mask = np.logical_and(wavelength >= np.min(lam), wavelength <= np.max(lam))
         result[mask] = f(wavelength[mask])
         if self.telescope_type == 'VERITAS' or self.telescope_type == 'VERITAS++':
             result = result * 0.6
@@ -409,14 +426,13 @@ class Instrument():
         if wavelength is None:
             wavelength = self.default_wavelengths
         # Interpolate quantum efficiency for a given telescope:
-        data = ascii.read("{}/{}".format(reference_files_path, self.qes_per_telescope[self.telescope_type]),
-                        data_start=1, guess=False, delimiter=',', format='no_header')
-        f = interpolate.interp1d(data['col1'], data['col2'])
+        lam, value = _reference_curve(self.qes_per_telescope[self.telescope_type])
+        f = interpolate.interp1d(lam, value)
         result = np.zeros_like(wavelength, dtype=float)
         # The range of wavelengths is wide enough to cover all possible filters
         # so for each one we get their lower and upper bounds and do the calculations
         # within those bounds to be faster.
-        mask = np.logical_and(wavelength >= np.min(data['col1']), wavelength <= np.max(data['col1']))
+        mask = np.logical_and(wavelength >= np.min(lam), wavelength <= np.max(lam))
         result[mask] = f(wavelength[mask])
         if self.telescope_type == 'VERITAS' or self.telescope_type == 'VERITAS++':
             result = result * 0.85
@@ -430,11 +446,10 @@ class Instrument():
         if wavelength is None:
             wavelength = self.default_wavelengths
         # Interpolate camera transmission for a given IACT:
-        data = ascii.read("{}/{}".format(reference_files_path, self.camera_transmission_per_telescope[self.telescope_type]),
-                        data_start=1, guess=False, delimiter=',', format='no_header')
-        f = interpolate.interp1d(data['col1'], data['col2'])
+        lam, value = _reference_curve(self.camera_transmission_per_telescope[self.telescope_type])
+        f = interpolate.interp1d(lam, value)
         result = np.zeros_like(wavelength, dtype=float)
-        mask = np.logical_and(wavelength >= np.min(data['col1']), wavelength <= np.max(data['col1']))
+        mask = np.logical_and(wavelength >= np.min(lam), wavelength <= np.max(lam))
         if self.telescope_type == 'MST-N' or self.telescope_type == 'VERITAS' or self.telescope_type == 'VERITAS++' or self.telescope_type == 'MAGIC':
             result[mask] = f(wavelength[mask])/100.
         else:
@@ -480,15 +495,15 @@ class Instrument():
         # This function extracts the transmission above 100km altitude
         filename = "atm_trans_2150_1_10_0_0_2150.dat" if self.site == "Paranal" else "atm_trans_2147_1_3_0_0_0.dat"
 
-        col_names = ["wavelength(nm)", "2.197", "2.247", "2.347", "2.447",
+        col_names = ("wavelength(nm)", "2.197", "2.247", "2.347", "2.447",
                     "2.647", "2.847", "3.147", "3.647", "4.147", "4.500", "5.000",
                     "5.500", "6.000", "7.000", "8.000", "9.000", "10.000", "11.000",
                     "12.000", "13.000", "14.000", "15.000", "16.000", "18.000", "20.000",
                     "22.000", "24.000", "26.000", "28.000", "30.000", "32.500", "35.000",
                     "37.500", "40.000", "45.000", "50.000", "60.000", "70.000", "80.000",
-                    "100.000"]
+                    "100.000")
 
-        data = ascii.read("{}/{}".format(reference_files_path, filename), format='no_header',
+        data = _read_table("{}/{}".format(reference_files_path, filename), format='no_header',
                         names=col_names, data_start=0, guess=False, delimiter=' ')
         f = interpolate.interp1d(data['wavelength(nm)'], data["100.000"])
         result = np.zeros_like(wavelength, dtype=float)
@@ -595,7 +610,7 @@ class Instrument():
         resp = self.response(wl)
         phi = vega_photon_density(wl) * 10 ** (0.4 * VEGA_B_MAGNITUDE)
         rate = self.mirror_area_per_telescope[self.telescope_type] * 1e4 * \
-            _trapz(resp * phi, wl) * 10    # 1e4: m2 -> cm2, 10: nm -> A
+            trapz(resp * phi, wl) * 10    # 1e4: m2 -> cm2, 10: nm -> A
         rate *= self.halo_transmission_per_telescope[self.telescope_type]   # star only, not the NSB
         if temperature_K is None:
             return rate
@@ -603,7 +618,7 @@ class Instrument():
 
         def response_over_b(T):
             bb = planck_photon(wl * nm_m, T)
-            return _trapz(resp * bb, wl) / _trapz(s_b * bb, wl)
+            return trapz(resp * bb, wl) / trapz(s_b * bb, wl)
 
         return rate * response_over_b(temperature_K) / response_over_b(T_VEGA_K)
 
@@ -618,11 +633,11 @@ class Instrument():
     def nsb_spectrum(moon=False):
         # Read nsb spectrum
         filename = "Spectra_NSB_ref.txt" if not moon else "Spectra_NSB_halfmoon.txt"
-        data = ascii.read("{}/{}".format(reference_files_path, filename), format='no_header',
-                        names = ['wavelength(nm)', 'flux'], data_start=0,
-                        guess=False, delimiter=' ')
-        # Note flux is in units of 1 / (nm m^2 ns sr)
-        return data
+        data = _read_table("{}/{}".format(reference_files_path, filename), format='no_header',
+                           names=('wavelength(nm)', 'flux'), data_start=0,
+                           guess=False, delimiter=' ')
+        # Note flux is in units of 1 / (nm m^2 ns sr). A copy: the cached table is shared.
+        return data.copy()
 
     def pixel_solid_angle(self):
         """Solid angle of one pixel (deg^2): the FoV is its flat-to-flat size; hexagon, square or circle."""
@@ -772,7 +787,8 @@ class Instrument():
         throughput_factor : float
             Extra multiplicative efficiency applied to both the star and the
             NSB photons, e.g. the fraction of mirror area left when some
-            panels are faulty, or a measured cloud transmission.
+            panels are faulty, or a measured cloud transmission. Not to the
+            electronic pedestal.
         temperature_K : float, optional
             Effective temperature of the star, for the colour term of star_photon_rate
             (default: Vega colours, B - V = 0). See physics.teff_from_spectral_type.
@@ -807,7 +823,8 @@ class Instrument():
         finally:
             self.set_airmass(previous_airmass)
         B = self.number_nsb_photons(moon=moon) * time_binning.to('ns').value
-        P = pedestal_pe_per_ns * time_binning.to('ns').value * throughput_factor
+        # Electronic, so not scaled by throughput_factor (mirror area, clouds): only light is.
+        P = pedestal_pe_per_ns * time_binning.to('ns').value
         S = S * throughput_factor * psf_containment
         B = B * throughput_factor
 
@@ -857,3 +874,21 @@ class Instrument():
         """
         budget = self.noise_budget(magnitude, time_binning, ntels=ntels, **kwargs)
         return 1.0 / budget['sigma_total']
+
+_SHARED_INSTRUMENTS = {}
+
+
+def instrument_for(telescope_name="MAGIC", extinction_k_B=None, filter_type=None):
+    """
+    The shared (cached) Instrument of a telescope: LST for LST-*, MAGIC otherwise, at La Palma, with the optical
+    filter ``filter_type`` (None: no filter) and the B-band extinction ``extinction_k_B`` (mag/airmass, e.g. the
+    observation log's; None keeps MODTRAN). One instance per (kind, filter, k_B), so a caller never changes what
+    another sees: use it read-only (no set_filter / set_extinction_k_B on it; build an Instrument for that).
+    """
+    kind = "LST" if str(telescope_name).startswith("LST") else "MAGIC"
+    key = (kind, filter_type, None if extinction_k_B is None else float(extinction_k_B))
+    if key not in _SHARED_INSTRUMENTS:
+        instr = Instrument(kind, filter_type=filter_type, site="LaPalma")
+        instr.set_extinction_k_B(extinction_k_B)
+        _SHARED_INSTRUMENTS[key] = instr
+    return _SHARED_INSTRUMENTS[key]

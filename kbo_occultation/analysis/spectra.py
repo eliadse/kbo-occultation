@@ -21,6 +21,9 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 from scipy.signal import welch
 
+from ..stats import trapz
+_trapz = trapz        # old name, still imported by notebooks/psd_flattening_comparison.ipynb
+
 SEGMENT_SAMPLES = 2 ** 16          # ~34 s at 0.524 ms: 0.03 Hz resolution
 
 
@@ -122,10 +125,6 @@ def lightcurve_psd(lc, nperseg_target: int = SEGMENT_SAMPLES, return_info: bool 
                            nperseg_target, return_info=return_info)
 
 
-def _trapz(y, x):
-    return float((getattr(np, "trapezoid", None) or np.trapz)(y, x))
-
-
 def inband_rms(lc, band: Tuple[float, float], nperseg_target: int = SEGMENT_SAMPLES,
                return_info: bool = False):
     """
@@ -135,7 +134,7 @@ def inband_rms(lc, band: Tuple[float, float], nperseg_target: int = SEGMENT_SAMP
     """
     f, psd, info = lightcurve_psd(lc, nperseg_target, return_info=True)
     sel = (f >= band[0]) & (f <= band[1])
-    rms = float(np.sqrt(_trapz(psd[sel], f[sel]))) if sel.sum() > 1 else float("nan")
+    rms = float(np.sqrt(trapz(psd[sel], f[sel]))) if sel.sum() > 1 else float("nan")
     return (rms, info) if return_info else rms
 
 
@@ -170,7 +169,7 @@ def noise_band_numbers(lc, band: Tuple[float, float], template_delta: Optional[n
     """
     f, psd, info = lightcurve_psd(lc, nperseg_target, return_info=True)
     sel = (f >= band[0]) & (f <= band[1])
-    out = {"inband_rms": float(np.sqrt(_trapz(psd[sel], f[sel]))) if sel.sum() > 1 else float("nan"),
+    out = {"inband_rms": float(np.sqrt(trapz(psd[sel], f[sel]))) if sel.sum() > 1 else float("nan"),
            "welch_short": float(info["short"])}
     if template_delta is not None:
         out["mf_sigma"] = matched_filter_sigma(f, psd, template_delta, 1.0 / lc.dt)

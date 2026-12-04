@@ -1,9 +1,10 @@
 import numpy as np
 import pytest
 
-from kbo_occultation.config import ORM_ARRAY
-from kbo_occultation.analysis.coincidence import (TelescopeSearchResult, accidental_coincidence_rate,
-                                         coincidence_tolerance_s, match_coincidences)
+from kbo_occultation.config import COINCIDENCE_JITTER_S, ORM_ARRAY
+from kbo_occultation.analysis.coincidence import (TelescopeSearchResult, _slide_offsets,
+                                                  accidental_coincidence_rate, coincidence_tolerance_s,
+                                                  match_coincidences)
 from kbo_occultation.simulation.kinematics import ShadowKinematics
 from kbo_occultation.analysis.matched_filter import Candidate
 
@@ -74,15 +75,24 @@ def test_max_pairwise_dt_cut_rejects_chained_cluster():
 
 def test_tolerance_isotropic_and_projected():
     kin_iso = ShadowKinematics(v_rel_mps=25_000.0)
-    tol = coincidence_tolerance_s(ORM_ARRAY, kin_iso, template_duration_s=0.3,
-                                  template_allowance=0.5)
+    tol = coincidence_tolerance_s(ORM_ARRAY, kin_iso, timing_jitter_s=0.15)
     expected = ORM_ARRAY.max_baseline_m() / 25_000.0 + 0.15
     assert np.isclose(tol, expected)
 
     # A drift direction pointing straight up only sees the few-metre height differences (< 1 ms):
     kin_up = ShadowKinematics(v_rel_mps=25_000.0, direction_enu=np.array([0.0, 0.0, 1.0]))
-    tol_up = coincidence_tolerance_s(ORM_ARRAY, kin_up, 0.3, template_allowance=0.5)
+    tol_up = coincidence_tolerance_s(ORM_ARRAY, kin_up, timing_jitter_s=0.15)
     assert np.isclose(tol_up, 0.15, atol=1e-3)
+
+
+def test_tolerance_default_is_the_measured_jitter_not_the_template_span():
+    kin = ShadowKinematics(v_rel_mps=25_000.0)
+    tol = coincidence_tolerance_s(ORM_ARRAY, kin)
+    assert np.isclose(tol, ORM_ARRAY.max_baseline_m() / 25_000.0 + COINCIDENCE_JITTER_S)
+    assert tol < 0.1
+    # the old positional template duration is refused rather than read as a jitter
+    with pytest.raises(TypeError):
+        coincidence_tolerance_s(ORM_ARRAY, kin, 0.8)
 
 
 def test_accidental_rate_matches_analytic_two_fold():
@@ -109,3 +119,31 @@ def test_accidental_rate_rejects_small_shift():
     res = [result("C", [1.0]), result("A", [2.0])]
     with pytest.raises(ValueError):
         accidental_coincidence_rate(res, tolerance_s=10.0, live_time_s=100.0, min_shift_s=5.0)
+
+
+def test_time_slides_never_realign_any_pair_of_three_telescopes():
+    # One genuine simultaneous event in all three telescopes and nothing else: every pair of
+    # telescopes is shifted >= min_shift_s > tolerance apart, so no slide may rebuild a coincidence.
+    # (With offsets j * delta, telescopes 0 and 2 came back to zero lag when delta ~ T / 2.)
+    T = 100.0
+    res = [result(ch, [50.0], live=T) for ch in ("C", "A", "B")]
+    acc = accidental_coincidence_rate(res, tolerance_s=0.5, live_time_s=T, n_shifts=5000,
+                                      min_shift_s=5.0, seed=3)
+    assert acc.counts.sum() == 0
+
+
+def test_slide_offsets_keep_every_pair_apart():
+    rng = np.random.default_rng(0)
+    for _ in range(500):
+        off = _slide_offsets(3, 100.0, 20.0, rng)
+        assert off[0] == 0.0
+        for i in range(3):
+            for j in range(i + 1, 3):
+                gap = abs(off[i] - off[j]) % 100.0
+                assert min(gap, 100.0 - gap) >= 20.0
+
+
+def test_accidental_rate_rejects_too_many_telescopes_for_the_live_time():
+    res = [result(ch, [1.0], live=12.0) for ch in ("C", "A", "B")]
+    with pytest.raises(ValueError):
+        accidental_coincidence_rate(res, tolerance_s=0.5, live_time_s=12.0, min_shift_s=5.0)

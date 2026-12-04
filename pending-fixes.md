@@ -1,6 +1,6 @@
 # Pending fixes
 
-Open items in the package and the SNR analysis, as of 2026-11-02. Each item lists where the problem
+Open items in the package and the SNR analysis, as of 2026-12-01. Each item lists where the problem
 lives and what a fix would do. The completed items of `photon-zeropoint-future-fixes.md` (now deleted) are
 recorded in the git history (commits `8161b09`, `7d90d42`).
 
@@ -29,9 +29,57 @@ recorded in the git history (commits `8161b09`, `7d90d42`).
    - It sets the short/long-exposure crossover t ~ D / v and so the short-exposure limit (~7·10⁻⁴ for MAGIC).
    - Fix: replace by a measured value (site turbulence profile or the light curves' scintillation spectrum).
 
+6. **Earth's rotation is not in the shadow velocity** (`kinematics.shadow_velocity_from_target`,
+   `shadow_velocity_opposition`).
+   - Both use the Earth's centre (barycentric velocity, or the mean orbital speed). The `location` argument only
+     expresses the drift direction in ENU. The ORM moves at 408 m/s.
+   - HD 175754 at opposition, 39 AU (added 2026-11-25): at transit v = 24.60 → 25.01 km/s with the site velocity
+     (+1.7 %), direction 0.1–0.3°. Inter-telescope delays change ~0.1 ms against a 405 ms window, and the event
+     rate goes up 1.7 %, so it is negligible at opposition.
+   - It would matter away from opposition, near the stationary points, where v drops to a few km/s.
+   - Fix: an `include_rotation` flag that subtracts perp(v_site), with `v_site` from `location.get_gcrs_posvel(t)`.
+     `examples/simulation/shadow_track_on_array.py` would then pick it up.
+
+7. **Shot term of the variance proxy uses F², not ⟨A⁴⟩/⟨A²⟩²** (`Instrument.noise_budget`, `excess_noise_factor`).
+   - The fast signal is the variance of 2¹⁸ samples, so a photoelectron of amplitude A adds A², and for
+     little-overlapping pulses the relative variance of the proxy is ⟨A⁴⟩/⟨A²⟩² / N_pe (about 1.9 for a Gaussian
+     amplitude spread with F = 1.15), not F² / N_pe (1.32). At the rates of bright stars the pulses overlap and the
+     waveform is Gaussian, so the formula is only an approximation of the shot term.
+   - Effect: the shot term is 2–14 % of the model's white variance for LST-1 (5–35 % for MAGIC) up to B = 8.6, so
+     at most +6 % (LST-1) / +15 % (MAGIC) in white variance. Small, but check it with the single-photoelectron spectrum.
+   - Not touched when the nominal LST-1 profiles were built (2026-12-01); the photon-transfer fit of
+     `analysis/nominal.py` cannot give photoelectron counts on LST-1 (see the next item).
+
+8. **LST-1 frame noise is level dependent, 20× above photon statistics** (found 2026-12-01 with
+   `nominal.photon_transfer_fit`).
+   - Pooled over the star runs and dark patches of a night, var(frame) = a L + b + c L² gives a ≈ 1.7·10⁻³ on both nights
+     (c ≈ 0 in August, floor 0.3 % in March; L only spans ×1.5–3 so a, b, c are degenerate). With the model's
+     photoelectrons per frame (≳ 10⁶) the Poisson term is ~20× smaller. MAGIC shows a ≈ 0 and a floor of 0.47–0.57 %.
+   - So `a` on LST-1 is not shot noise and the photon transfer curve cannot calibrate photoelectrons there. Related to item 3.
+   - Fix: a run with a wide range of light on one pixel (stars of very different B, or a lamp / filter series).
+
+9. **Infinity-focus test of 2026-03-08 was on HD-40626, gain ×1.27–1.29, not ×2 on HD-45563** (user, 2026-12-01).
+   - Wrong in `notebooks/snr_study.ipynb` (`FOCUS_STAR_GAIN = 2.0`), the `--focus 1 2` scenario of
+     `examples/studies/min_detectable_size.py` and `catalogue_min_size.py`, `min-size-plan.md:90-93` and README
+     "Minimum detectable size" (LST-1 at infinity focus, star light × 2).
+   - The DC on the star went from 13.7 (12 km, HD-40626 run) to 16.9 (22:20:40-22:23:00 UTC) with an off-star level of 2.35,
+     i.e. (16.9 − 2.35) / (13.7 − 2.35) = 1.28. The gain depends on the star's offset in the pixel: ≤ 1.45 for a centred star.
+
+10. **Sky-linked noise is missing from the extrapolated measured profiles** (`min_size.noise_psd`, `excess_scaling`).
+    - The dark patches of 2026-08-19 have a PSD 35–70× (LST-1) and 7–17× (MAGIC) the model's white level at 30–95 Hz, and
+      scaled by the sky's share of the light, (1 − f★)², they reproduce most of the noise of the faint LST-1 star runs.
+    - The measured profiles are moved to another magnitude with the *model's* star fraction (0.96 for LST-1 at B = 6, where the measured one is 0.83), so
+      the faint-star noise is extrapolated from a bright star's excess and comes out far too low for LST-1: at B = 9 the nominal
+      LST-1 profile (with the additive term) has 1.2 % in-band rms against 0.43 % for the old reference.
+    - `NoiseProfile.S_additive` (new) carries the term and `analysis/nominal.py` measures it for LST-1. The same could be done for MAGIC-1/2 (dark patches exist).
+    - The part below 0.5 Hz is drift of the fast chain, not light (notebook `synthetic_upper_limits_4LSTs`, figure 13): on 2026-08-19 the LST-1 DC takes one value for the whole run
+      (HD170263: 2.60 for 355 s; DarkPatch54: 1.90 for 310 s) while the fast signal wanders by 36–39 % peak to peak in 0.2 s bins; on HD-40626 (March) the DC sees 0.94 % where the fast channel has 2.6 %.
+      Combining with the DC at 0.5 Hz removes it, but that is below the DC Nyquist only for the 08-19 DC (0.5 Hz; March 0.25 Hz) and the package guard refuses it (limit 0.4 / 0.2 Hz).
+      It is only 13–16 % of the in-band variance of the nominal profile (73–77 % is at 1–25 Hz, out of the DC's reach), so the faint-star excess is not explained by it.
+
 ## Notebooks and scripts
 
-6. **`notebooks/snr_review/build_notebook.py` keeps its own copy of the old noise budget.**
+11. **`notebooks/snr_review/build_notebook.py` keeps its own copy of the old noise budget.**
    - Scintillation in cm with 1/(2t) (line ~415), the per-bin `sigma_elec` term, the floor on MAGIC only,
      circular pixel, no PSF containment, NSB from the dark-run mean.
    - It is self-contained, so it still runs, but its numbers disagree with `Instrument.noise_budget`.
@@ -39,7 +87,27 @@ recorded in the git history (commits `8161b09`, `7d90d42`).
 
 ## Analysis
 
-7. **Mean-based vs detrended SNR gap.** Find out why `mean_*` and `detr` differ so much on real data.
-8. **High-pass default** (`config.HIGHPASS_CUTOFF_HZ = 3.0`). Re-run
+12. **Mean-based vs detrended SNR gap.** Find out why `mean_*` and `detr` differ so much on real data.
+13. **High-pass default** (`config.HIGHPASS_CUTOFF_HZ = 3.0`). Re-run
    `examples/studies/noise_removal_comparison.py` with more nights before changing it: the current ranking
    rests on 0.73 telescope-hours.
+
+## Legacy search path
+
+14. **`search.search_observation` and `injection_batch` no longer match the search the results come from**
+    (found in the 2026-12-04 audit). The calibrated search is `mimic.search_lightcurve` (used by `kbo-night mimic`,
+    `noise_removal` and `min_size`); the legacy path is only used by `examples/real_data/search_observation.py`,
+    `injection_montecarlo.py`, `array_mc_benchmark.py` and `tests/unit/test_array_pipeline.py`. Differences:
+    - templates: a 6000 K, 0.01 mas star in a 300–650 nm trapezoid, no telescope response (`mimic.star_bank` uses
+      the observed star's size and temperature through each telescope's response); no 5.24 ms binning of the data;
+    - a χ² shape veto at 2.0 with the white-noise (`local_block`) weights, which misfires on red noise (the
+      calibrated search keeps every candidate and uses empirical weights);
+    - with `correction="highpass"` the reshaped template is 2 × 10 template durations long, so the empirical σ
+      window defaults to ~640 s instead of ~32 s and 32 s of lags are lost at the run edges;
+    - `run_array_injection_monte_carlo` normalises every trial slice with its own empirical σ (±10 % trial to trial;
+      `run_injection_monte_carlo` already reuses the full-run σ), and its `efficiency_curve` is the one documented as
+      the input of `upper_limits`;
+    - both Monte Carlos re-correct the whole run for every trial and method (`noise_removal` re-corrects only a
+      ±60 s window, exact for affine corrections).
+    - Fix: rebuild `search_observation` on `mimic.star_bank` + `search_lightcurve`, and the array efficiency on
+      `noise_removal.injection_efficiency_array` + `min_size.measured_efficiency`; or deprecate the legacy path.

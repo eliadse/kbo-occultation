@@ -4,75 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from .physics import (planck_photon, filter_transmission, fresnel_intensity_radial, AU_m, km_m, nm_m, mas_to_rad, fresnel_point_intensity)
-from .instruments import *
-
-def simulate_poly_point(kbo, star, bandpass, grid, numerics, weight_rel_tol=1e-6):
-    
-    # KBO parameters
-    D_m = kbo.distance_au * AU_m
-    R_m = kbo.radius_m
-    b_m = kbo.impact_parameter_m
-    
-    # Spatial grid
-    x_m = np.linspace(-grid.x_max_m, grid.x_max_m, grid.n_x)
-
-    # Wavelength grid
-    lambdas_nm = np.linspace(bandpass.lam_min_nm, bandpass.lam_max_nm, bandpass.n_lambda)
-    lambdas_m = lambdas_nm * nm_m
-
-    # Spectral weights
-    spec_w = planck_photon(lambdas_m, star.temperature_K)
-    filt_w = filter_transmission(lambdas_nm, bandpass.lam_min_nm, bandpass.lam_max_nm)
-    weights = spec_w * filt_w
-    weights /= weights.sum()
-
-    N_int = numerics.n_int
-
-    """ Monochromatic and polychromatic point source"""
-    r_obs = np.sqrt(x_m**2 + b_m**2)
-    total = np.zeros(len(x_m))
-    weight_floor = weight_rel_tol * weights.max()
-    for lam_m, w in zip(lambdas_m, weights):
-        if w < weight_floor:
-            continue
-        #total += w * fresnel_intensity_radial(r_obs, R_m, D_m, lam_m, N_int)
-        F = np.sqrt(lam_m * D_m / 2.0)
-
-        r = r_obs / F
-        rho = R_m / F
-        total += w * fresnel_point_intensity(r, rho, N_int)
-    return x_m, total
-
-def apply_stellar_disk(x_m, intensity, star_radius_m, n_star_side):
-    """
-    Convolve intensity with a uniform stellar disk.
-    """
-
-    # Build 2D grid of stellar offsets
-    R = star_radius_m
-
-    offsets = np.linspace(-R, R, n_star_side)
-    dx, dy = np.meshgrid(offsets, offsets)
-
-    mask = dx**2 + dy**2 <= R**2
-
-    dx = dx[mask]
-    dy = dy[mask]
-
-    convolved = np.zeros_like(intensity)
-
-    for shift in dx:
-        shifted = np.interp(x_m + shift, x_m, intensity, left=1.0, right=1.0)
-        convolved += shifted
-
-    convolved /= len(dx)
-
-    return convolved
+from ..config import GridConfig, NumericalConfig, StarConfig
+from .physics import AU_m, filter_transmission, fresnel_point_intensity, mas_to_rad, nm_m, planck_photon
 
 def apply_stellar_disk_2d(x_m, intensity_radial, r_grid_m, star_radius_m, impact_parameter_m, n_star_side):
     """
-    Exact 2D convolution with a uniform stellar disk.
+    2D average of I(r) over a uniform stellar disk, sampled on an n_star_side x n_star_side grid of offsets
+    (OccultationEngine evaluates it once per profile at b = 0 on its radial grid; see its docstring).
 
     Parameters
     ----------
@@ -133,6 +71,13 @@ class OccultationEngine:
     makes it safe to cache profiles by ``(R_m, D_m)`` alone and reuse
     them across a whole parameter sweep (see ``sweep.py``).
 
+    The stellar disk is uniform and I(r) is radially symmetric, so the
+    disk-averaged pattern is radially symmetric too: the light curve at
+    impact parameter b is J(sqrt(x^2 + b^2)), with J(rho) the disk average
+    of I at distance rho from the shadow centre. J is computed once per
+    (R_m, D_m, star radius) on the radial grid and cached, so a new impact
+    parameter costs one interpolation, not a 2D convolution.
+
     If you call ``compute()`` with a star size or impact parameter that
     needs a larger radial grid than the engine was built for, the grid is
     transparently extended (and the profile cache is invalidated, since
@@ -167,8 +112,10 @@ class OccultationEngine:
         self.r_grid_m = np.linspace(0, self.r_max_m, self.numerics.n_r_grid)
 
         # --- cached fresnel profiles, keyed by (R_m, D_m) only, since
-        #     r_grid_m is now fixed for the life of this engine ---
+        #     r_grid_m is now fixed for the life of this engine; and the
+        #     disk-averaged profiles J(rho), keyed by (R_m, D_m, r_star_m) ---
         self._fresnel_cache = {}
+        self._disk_cache = {}
 
     def _compute_weights(self, response):
         spec_w = planck_photon(self.lambdas_nm * nm_m, self.temperature_K)
@@ -200,6 +147,7 @@ class OccultationEngine:
         self.r_max_m = r_needed_m * 1.05
         self.r_grid_m = np.linspace(0, self.r_max_m, self.numerics.n_r_grid)
         self._fresnel_cache = {}
+        self._disk_cache = {}
 
     def _per_wavelength(self, lambdas_m, r_m, R_m, D_m):
         """
@@ -247,6 +195,7 @@ class OccultationEngine:
         """
         self.response = response
         self.weights = self._compute_weights(response)
+        self._disk_cache = {}          # J(rho) depends on the weights; the per-wavelength profiles do not
 
     def get_response(self):
         """
@@ -308,18 +257,42 @@ class OccultationEngine:
         r_needed = np.sqrt((self.x_m.max() + r_star_m)**2 + (r_star_m + b_m)**2)
         self._ensure_radial_grid_covers(r_needed)
 
-        # --- polychromatic radial intensity, on the shared fixed grid ---
-        profiles = self._get_fresnel_profiles(R_m, D_m)
-
-        # Apply weights from transmission/filters etc. Weighted sum over wavelength axis
-        intensity_radial = np.tensordot(self.weights, profiles, axes=(0, 0))
-
-        # --- 2D stellar convolution ---
-        intensity = apply_stellar_disk_2d(
-            self.x_m, intensity_radial, self.r_grid_m, r_star_m, b_m, self.numerics.n_star_side
-        )
+        # --- disk-averaged radial profile J(rho), then the chord at impact parameter b ---
+        disk_profile = self._get_disk_profile(R_m, D_m, r_star_m)
+        intensity = np.interp(np.hypot(self.x_m, b_m), self.r_grid_m, disk_profile)
 
         return self.x_m, intensity
+
+    def _get_disk_profile(self, R_m, D_m, r_star_m):
+        """
+        J(rho) on self.r_grid_m: the polychromatic Fresnel profile averaged over a
+        uniform stellar disk of radius r_star_m centred at distance rho from the
+        shadow centre (see the class docstring). Cached by (R_m, D_m, r_star_m).
+        """
+        key = (R_m, D_m, r_star_m)
+        if key not in self._disk_cache:
+            # Weighted sum over the wavelength axis (transmission, filters, star spectrum)
+            intensity_radial = np.tensordot(self.weights, self._get_fresnel_profiles(R_m, D_m), axes=(0, 0))
+            self._disk_cache[key] = apply_stellar_disk_2d(
+                self.r_grid_m, intensity_radial, self.r_grid_m, r_star_m, 0.0, self.numerics.n_star_side)
+        return self._disk_cache[key]
+
+def template_engine(star_mas, temperature_K, band, distance_au, *, half_span_m=10000.0, dx_m=5.0, n_r_grid=4000,
+                    n_star_side=64, response=None, max_impact_m=0.0):
+    """
+    OccultationEngine of one star on a template grid of +-half_span_m (step dx_m): the one construction behind
+    the search bank (mimic.search_templates) and the injected patterns (min_size.injection_patterns /
+    width_signals). The radial grid reaches the largest impact parameter max_impact_m; n_r_grid is its point
+    count for b = 0, scaled up with the extent so that the step does not change with b.
+    """
+    grid = GridConfig(half_span_m, int(round(2.0 * half_span_m / dx_m)))
+    r_star = star_mas * mas_to_rad * distance_au * AU_m
+    r_max_0 = 1.2 * np.hypot(half_span_m + r_star, r_star)
+    r_max = 1.2 * np.hypot(half_span_m + r_star, r_star + abs(max_impact_m))
+    numerics = NumericalConfig(n_r_grid=int(round(n_r_grid * r_max / r_max_0)), n_star_side=n_star_side)
+    return OccultationEngine(StarConfig(temperature_K, star_mas), band, grid, numerics,
+                             response=response, r_max_m=r_max)
+
 
 # ───────────────────────────────────────────────────────────
 # Backward-compatible wrapper

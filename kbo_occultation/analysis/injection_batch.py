@@ -37,6 +37,12 @@ be many hours for a useful grid). Two things make this tractable:
 Injection itself is always processed one trial at a time: inject, correct,
 slice, score, record, discard -- never multiple trials' signals combined
 into one array.
+
+NOTE (2026-12-04): this legacy path no longer matches the calibrated search
+(``mimic.search_lightcurve``, used by ``kbo-night mimic``, ``noise_removal``
+and ``min_size``): different templates, no binning, a white-noise chi2 veto,
+a per-slice sigma in the array Monte Carlo. See pending-fixes.md item 14
+before using its efficiencies for upper limits.
 """
 
 from dataclasses import dataclass, asdict
@@ -446,9 +452,12 @@ def run_injection_monte_carlo(
                 else:
                     search_time, search_intensity = search_templates[(method, radius_m)]
                     # Slice of the full-series sigma that this window's lags correspond to.
+                    # Same template length M as sliding_matched_filter_snr, which resamples with the
+                    # median step of the series (lc.dt can differ from it in the last bit).
                     first = int(np.flatnonzero(mask)[0])
+                    dt_local = float(np.median(np.diff(local_time)))
                     n_lag = len(local_time) - len(np.arange(search_time.min(), search_time.max(),
-                                                            lc.dt)) + 1
+                                                            dt_local)) + 1
                     trial_amp_sigma = full_amp_sigma[(method, radius_m)][first:first + n_lag]
 
                 mf = sliding_matched_filter_snr(
@@ -612,7 +621,7 @@ def run_array_injection_monte_carlo(
     if template_pad_s is None:
         template_pad_s = 10.0 * common_template_duration_s
 
-    tolerance_s = coincidence_tolerance_s(array, kinematics, common_template_duration_s)
+    tolerance_s = coincidence_tolerance_s(array, kinematics)
 
     # ─── 2. Shared random reference injection times (drawn on one channel's grid;
     # all channels share the same time grid from from_stat_binary_all) ───

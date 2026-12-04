@@ -624,14 +624,15 @@ def test_band_response_reproduces_the_trapezoid_bank_and_telescope_response_diff
 
 
 def test_star_bank_is_shared_by_telescopes_with_the_same_response_and_split_by_filter():
-    from kbo_occultation.analysis.mimic import MimicConfig, bank_instrument, star_bank
+    from kbo_occultation.analysis.mimic import MimicConfig, star_bank
+    from kbo_occultation.simulation.instruments import instrument_for
 
     cfg = MimicConfig(template_radii_m=(100.0,))
     v = 25000.0
-    magic, lst = bank_instrument("MAGIC-1"), bank_instrument("LST-1")
-    assert magic is not lst and magic is bank_instrument("MAGIC-2")                   # one Instrument per kind
+    magic, lst = instrument_for("MAGIC-1"), instrument_for("LST-1")
+    assert magic is not lst and magic is instrument_for("MAGIC-2")                    # one Instrument per kind
     assert star_bank(cfg, _Obs(9.0), v, magic) is star_bank(cfg, _Obs(9.0), v, lst)   # same response curve, one bank
-    filtered = star_bank(cfg, _Obs(9.0), v, bank_instrument("MAGIC-1", "bessell_B"))
+    filtered = star_bank(cfg, _Obs(9.0), v, instrument_for("MAGIC-1", filter_type="bessell_B"))
     assert filtered is not star_bank(cfg, _Obs(9.0), v, magic)
     assert star_bank(cfg, _Obs(9.0), v, magic) is not star_bank(MimicConfig(template_radii_m=(100.0,), response="band"),
                                                                 _Obs(9.0), v)
@@ -729,3 +730,28 @@ def test_centred_detection_width_is_the_shadow_width_times_the_central_probabili
     assert np.isnan(centred["p_tail"].iloc[0])
     undetected = ms.detection_width(star, group, cfg, templates, None, k=1, threshold={30.0: 1e6}, centred=True)
     assert undetected["width_m"].iloc[0] == pytest.approx(0.0, abs=1e-9)                # a threshold per radius
+
+
+def test_shared_instruments_are_keyed_by_filter_and_extinction_and_never_mutated():
+    from kbo_occultation.simulation.instruments import instrument_for
+
+    plain = instrument_for("LST-1")
+    assert instrument_for("LST-1", 0.23) is not plain and plain.extinction_k_B is None   # no shared state changed
+    assert instrument_for("LST-1", 0.23).extinction_k_B == 0.23
+    assert instrument_for("LST-1", filter_type="bessell_B").filter_type == "bessell_B"
+    assert plain.filter_type is None
+
+
+def test_the_noise_model_follows_the_optical_filter_of_the_config():
+    star = ms.TargetStar("B8", 8.0, 0.02)
+    p = ms.NoiseProfile(night="n", observation="o", channel="A", telescope="MAGIC-2", mag_B=8.0, teff_K=None,
+                        dt=ms.MinSizeConfig().bin_dt_s, freq=np.linspace(0, 95, 50), S_excess=np.zeros(50),
+                        star_fraction=1.0, star_fraction_model=1.0, sf_source="model", airmass=1.2,
+                        psf_containment=1.0, throughput=1.0, k_B=None, clipped_fraction=0.0, live_s=0.0)
+    open_budget = ms.model_budget(p, star.mag_B, None)
+    filtered_budget = ms.model_budget(p, star.mag_B, None, filter_type="bessell_B")
+    assert filtered_budget["star_photons"] < 0.7 * open_budget["star_photons"]      # the filter cuts the star light
+    assert filtered_budget["sigma_shot"] > open_budget["sigma_shot"]
+    open_psd = ms.noise_psd(p, star, ms.MinSizeConfig(), theory_only=True)
+    filtered_psd = ms.noise_psd(p, star, ms.MinSizeConfig(filter_type="bessell_B"), theory_only=True)
+    assert filtered_psd[0] > open_psd[0]                # the prediction uses the config's filter

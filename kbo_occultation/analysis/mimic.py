@@ -36,15 +36,15 @@ import numpy as np
 import pandas as pd
 from scipy.special import ndtr
 
-from ..config import (BandpassConfig, GridConfig, KBOConfig, NumericalConfig,
-                      ORM_ARRAY, StarConfig)
+from ..config import BandpassConfig, KBOConfig, ORM_ARRAY
 from ..observations.cc_reports import load_conditions
 from ..observations.dc_combine import flag_dc_excursions, load_dc_series
 from ..observations.photometry import LightCurve, good_time_lightcurve
-from ..simulation.engine import OccultationEngine
+from ..simulation.engine import template_engine
+from ..simulation.instruments import instrument_for
 from ..simulation.kinematics import (EARTH_SEMIMAJOR_AXIS_AU, ShadowKinematics,
                                      shadow_velocity_opposition)
-from ..simulation.physics import AU_m, mas_to_rad, star_radius_from_mag, teff_from_spectral_type
+from ..simulation.physics import star_radius_from_mag, teff_from_spectral_type
 from .coincidence import (TelescopeSearchResult, accidental_coincidence_rate,
                           coincidence_tolerance_s, match_coincidences)
 from .matched_filter import (Candidate, compute_baseline_and_sigma, find_candidates,
@@ -66,7 +66,7 @@ class MimicConfig:
     per_star_size: bool = True               # templates of the observed star (size from its B magnitude): ``star_bank``
     distance_au: float = 39.0                # Earth -> KBO at opposition; + 1 AU = the 40 AU heliocentric of min_size
     star_temperature_K: float = 10000.0
-    response: str = "telescope"              # templates through each telescope's response (``bank_instrument``) | "band"
+    response: str = "telescope"              # templates through each telescope's response (``instruments.instrument_for``) | "band"
     band: BandpassConfig = field(default_factory=lambda: BandpassConfig(320.0, 450.0, 21))   # "band": the trapezoid; "telescope": its n_lambda
     bin_samples: int = 10
     n_surrogates: int = 20
@@ -83,21 +83,9 @@ class MimicConfig:
 
 # ───────────────────────── templates and searching ──────────────────────────
 
-_BANK_INSTRUMENTS: Dict[tuple, object] = {}
-
-
 def bank_instrument(telescope_name: str = "MAGIC", filter_type: Optional[str] = None):
-    """
-    The (cached) ``Instrument`` whose ``response()`` shapes the templates of a telescope: LST for LST-*, MAGIC
-    otherwise, at La Palma, with the optical filter ``filter_type`` (None: no filter). The same model as the injected
-    patterns of ``min_size``. Not ``snr.instrument_for``: that one's extinction is changed per night.
-    """
-    from ..simulation.instruments import Instrument
-
-    kind = "LST" if str(telescope_name).startswith("LST") else "MAGIC"
-    if (kind, filter_type) not in _BANK_INSTRUMENTS:
-        _BANK_INSTRUMENTS[(kind, filter_type)] = Instrument(kind, filter_type=filter_type, site="LaPalma")
-    return _BANK_INSTRUMENTS[(kind, filter_type)]
+    """Old name, kept for the notebooks: ``instruments.instrument_for(telescope_name, filter_type=filter_type)``."""
+    return instrument_for(telescope_name, filter_type=filter_type)
 
 
 def _bandpass(cfg: MimicConfig, instrument=None) -> BandpassConfig:
@@ -107,7 +95,7 @@ def _bandpass(cfg: MimicConfig, instrument=None) -> BandpassConfig:
         return cfg.band
     if cfg.response != "telescope":
         raise ValueError(f"unknown MimicConfig.response {cfg.response!r}")
-    instrument = instrument or bank_instrument()
+    instrument = instrument or instrument_for()
     return BandpassConfig(*instrument.response_band(n_lambda=cfg.band.n_lambda))
 
 
@@ -117,21 +105,17 @@ def search_templates(cfg: MimicConfig, v_mps: float, star_mas: Optional[float] =
     """
     {radius: (template_time_s, intensity)}, shared span so one detrend window fits all. The star is
     ``cfg.star_mas`` / ``cfg.star_temperature_K`` unless ``star_mas`` / ``temperature_K`` are given
-    (``star_bank`` gives them for an observed star). Through ``instrument.response()`` (default ``bank_instrument()``)
+    (``star_bank`` gives them for an observed star). Through ``instrument.response()`` (default ``instrument_for()``)
     with ``cfg.response == "telescope"``, through the trapezoid ``cfg.band`` with ``"band"``.
     """
     star_mas = cfg.star_mas if star_mas is None else star_mas
     temperature_K = cfg.star_temperature_K if temperature_K is None else temperature_K
-    half = 10000.0
-    grid = GridConfig(half, int(2 * half / 5.0))
-    r_star = star_mas * mas_to_rad * cfg.distance_au * AU_m
     response = None
     if cfg.response == "telescope":
-        instrument = instrument or bank_instrument()
+        instrument = instrument or instrument_for()
         response = instrument.response
-    engine = OccultationEngine(StarConfig(temperature_K, star_mas), _bandpass(cfg, instrument), grid,
-                               NumericalConfig(n_r_grid=4000, n_star_side=48),
-                               response=response, r_max_m=1.3 * (half + 2 * r_star))
+    engine = template_engine(star_mas, temperature_K, _bandpass(cfg, instrument), cfg.distance_au,
+                             half_span_m=10000.0, dx_m=5.0, n_r_grid=4000, n_star_side=48, response=response)
     out = {}
     for radius in cfg.template_radii_m:
         x_m, intensity = engine.compute(KBOConfig(radius, cfg.distance_au, 0.0), star_mas)
@@ -166,7 +150,7 @@ def star_bank(cfg: MimicConfig, obs, v_mps: float, instrument=None) -> Dict[floa
     """
     The template bank of the star ``obs`` (``search_templates`` with its angular radius, ``star_mas_for``, and its
     temperature from the spectral type, else ``cfg.star_temperature_K``), through the response of ``instrument``
-    (``bank_instrument`` of the telescope that recorded the light curve). The star's size is known, the KBO's is not,
+    (``instruments.instrument_for`` of the telescope that recorded the light curve). The star's size is known, the KBO's is not,
     so the bank spans the KBO radii only. Cached by star size, temperature, radii, distance, response and velocity (the
     response by its sampled curve up to scale, so telescopes with the same shape share a bank): do not modify the returned arrays.
     """
@@ -177,7 +161,7 @@ def star_bank(cfg: MimicConfig, obs, v_mps: float, instrument=None) -> Dict[floa
     shape = (band.lam_min_nm, band.lam_max_nm, band.n_lambda)
     if cfg.response == "telescope":
         lam = np.linspace(band.lam_min_nm, band.lam_max_nm, band.n_lambda)
-        resp = np.asarray((instrument or bank_instrument()).response(lam), float)
+        resp = np.asarray((instrument or instrument_for()).response(lam), float)
         shape += (np.round(resp / resp.max(), 6).tobytes(),)      # the engine normalises the weights: only the shape counts
     key = (round(star_mas, 6), round(temperature, 1), tuple(float(r) for r in cfg.template_radii_m),
            cfg.distance_au, cfg.response, shape, round(float(v_mps), 3))
@@ -435,14 +419,14 @@ def run_mimic(log, nights=None, cfg: Optional[MimicConfig] = None, *, include_ex
 
     v = shadow_velocity_opposition(cfg.distance_au + EARTH_SEMIMAJOR_AXIS_AU)
     dur = _template_duration(search_templates(cfg, v))               # the span is the same for every star
-    tol = coincidence_tolerance_s(ORM_ARRAY, ShadowKinematics(v), dur)
+    tol = coincidence_tolerance_s(ORM_ARRAY, ShadowKinematics(v))
 
     for night in log.select(nights, include_excluded):
         for obs in night.stars.values():
             if not obs.has_cache:
                 continue
-            templates = {ch: star_bank(cfg, obs, v, bank_instrument(night.telescope(ch).name,
-                                                                    getattr(night, "optical_filter", None)))
+            templates = {ch: star_bank(cfg, obs, v, instrument_for(night.telescope(ch).name,
+                                                                   filter_type=getattr(night, "optical_filter", None)))
                          for ch in night.channels}
             t0, t1 = obs.time_span()
             aux = AuxData(night, cfg, t0, t1)

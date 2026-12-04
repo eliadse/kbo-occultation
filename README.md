@@ -55,6 +55,7 @@ examples/
 notebooks/
   snr_study.ipynb     the SNR study: kbo-night snr's tables plus noise diagnostics
   synthetic_upper_limits.ipynb   tutorial on synthetic light curves: templates, noise, injections, R50, observing time, upper limits
+  synthetic_upper_limits_4LSTs.ipynb   the same with the noise of a nominal LST-1 (section 3b'; the 4-LST array itself is not in yet)
 ```
 
 | Module | What it is for |
@@ -669,6 +670,30 @@ runs = sy.synthetic_runs([7.0, 8.0, 9.0], cfg, noise="white", n_runs=2, run_s=60
 # runs feed ms.calibrate_run / ms.predicted_snr like logged runs; obs.lightcurve(ch) is the generated noise
 ```
 
+### Nominal LST-1 noise
+
+The LST-1 runs of 2026-03-08 and 2026-08-19 were taken with the star off the centre of the pixel (uncompensated pointing error), the mirrors
+focused at 12 km instead of infinity, and mediocre weather, so their noise profiles are far above what the instrument should deliver.
+[analysis/nominal.py](kbo_occultation/analysis/nominal.py) builds `NoiseProfile`s of the **nominal** LST-1 (star centred, infinity focus, PSF D80 = 38 mm) from them:
+
+1. the **DC of the two powered pixels** (star over off-star level, against the model's star/NSB) and the **infinity-focus test** (LST-1 refocused on HD-40626
+   on 2026-03-08, gain ×1.27) give, through a hexagonal-pixel model (Gaussian core, uniform defocus disc), the star's offset and the containment of each run;
+2. the **dark patches** give the noise that has no star in it (`NoiseProfile.S_additive`, a fractional PSD of the sky, referred to each target star by
+   its model sky/star ratio in `min_size.noise_psd`): it grows as the star dims and is most of the noise of the faint-star runs;
+3. a **three-cornered hat** on the three telescopes gives the part shared with the MAGICs; what is left is LST-1's own, which is scaled by the pointing sensitivity
+   (`pointing`), kept (`keep`) or dropped (`zero`) in the nominal state.
+
+```python
+from kbo_occultation.analysis import nominal as nom, min_size as ms
+profiles = ms.load_profiles("outputs/min_size/profiles_2026-03-08_2026-08-19.npz")
+res = nom.build_nominal_lst(log, ("2026-03-08", "2026-08-19"), profiles, nom.NominalLSTConfig(specific_mode="pointing"))
+ms.save_profiles(res.profiles, "outputs/min_size/profiles_lst1_nominal.npz")   # channel "B" references for sy.synthetic_runs
+```
+
+`notebooks/synthetic_upper_limits_4LSTs.ipynb` (section 3b′) uses them. Things to know: the additive noise carries the largest uncertainty (the NSB factor that
+the focus test and the pixel model give enters it squared, `NominalLSTConfig.nsb_factor`; `additive_scale` = 0 drops it), the pixel model cannot reproduce the −0.09° to −0.13° pointing
+error found in recent tests together with the measured focus gain, and for faint stars the nominal profile is *noisier* than the old extrapolated reference (see `pending-fixes.md` items 8–10).
+
 ---
 
 ## Injection / recovery and upper limits
@@ -786,9 +811,6 @@ See [PATCH_NOTES.md](PATCH_NOTES.md) for the history of fixes.
   √(2k/N) (k = 2, N = 2¹⁸ → 0.39 % per frame, MAGIC and LST, averaging down with the
   number of frames per bin) and an optional red-noise term `red_noise_rms` (default 0,
   not reduced by binning or by combining telescopes). `scint_coeff` defaults to 1.5.
-- **Legacy functions** `compute_lightcurve_old` and `apply_stellar_disk` in
-  `simulation/engine.py` are kept only for comparison and are unused/buggy. Use
-  `compute_lightcurve` / `OccultationEngine`.
 
 ---
 

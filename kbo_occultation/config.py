@@ -18,6 +18,14 @@ DC_TRANSITION_FRAC = 0.5
 # Rolling-median window of the smoothed-DC trend (detrend correction).
 DC_DETREND_WINDOW_S = 10.0
 
+# Timing allowance of the coincidence window (coincidence.coincidence_tolerance_s), on top of the shadow
+# travel time between telescopes. Measured on the real-data array injections of the min-size calibration
+# (2025-12-16, 2026-03-08, 2026-08-19; 50-400 m, raw / whitened / butter_1): the recovered events of two
+# channels lie within 30 ms of each other (single channel |t - t0| < 50 ms), no pair falls at 75-100 ms,
+# and beyond that there are only noise candidates (150-800 ms). 75 ms sits in that gap. The old allowance,
+# half the template span (0.4 s for the +-10 km templates), was set by the grid, not by the event.
+COINCIDENCE_JITTER_S = 0.075
+
 @dataclass
 class KBOConfig:
     radius_m: float

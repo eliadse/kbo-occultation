@@ -5,7 +5,6 @@ PACKAGE_DATA = os.path.join(PACKAGE_ROOT, 'data')
 
 from .simulation.engine import (
     compute_lightcurve,
-    simulate_poly_point,
     OccultationEngine,
 )
 #from .instruments import (

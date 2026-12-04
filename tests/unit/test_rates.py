@@ -46,3 +46,12 @@ def test_efficiency_curve_clip_flag():
     assert EfficiencyCurve(r, e)(100.0) == 1.0
     assert EfficiencyCurve(r, e, clip=False)(100.0) == pytest.approx(1.5)
     assert EfficiencyCurve(r, e, clip=False)(1000.0) == 0.0
+
+
+def test_kbo_velocity_is_a_positive_speed_matching_the_opposition_formula():
+    from kbo_occultation.simulation.kinematics import shadow_velocity_opposition
+
+    for elongation_deg, a_au in ((180.0, 40.0), (150.0, 43.0)):
+        v = rates.kbo_velocity(1 * u.au, a_au * u.au, elongation_deg * u.deg).to(u.m / u.s).value
+        assert v > 0
+        assert v == pytest.approx(shadow_velocity_opposition(a_au, 180.0 - elongation_deg), rel=1e-4)

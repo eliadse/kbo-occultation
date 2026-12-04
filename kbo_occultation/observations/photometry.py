@@ -4,7 +4,6 @@ import json
 import os
 
 import numpy as np
-import matplotlib.pyplot as plt
 #import astropy.units as u
 #from astropy.time import Time
 
@@ -153,6 +152,7 @@ class LightCurve:
                 for ch in ["A", "B", "C"]}
 
     def plot(self, ax=None, **kwargs):
+       import matplotlib.pyplot as plt   # here, not at import: the package needs no plotting
        if ax is None:
            fig, ax = plt.subplots()
        ax.plot(self.time, self.signal, **kwargs)
@@ -270,6 +270,7 @@ def preprocess_observation(bin_path, out_path=None, *,
 
 
 def plot_lightcurves(lightcurves, labels=None, ax=None):
+    import matplotlib.pyplot as plt
     if ax is None:
         fig, ax = plt.subplots()
 

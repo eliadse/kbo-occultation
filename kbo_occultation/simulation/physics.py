@@ -5,7 +5,6 @@ from functools import lru_cache
 
 import numpy as np
 from astropy.io import fits
-from scipy.special import j0
 from scipy.special import jn
 
 from kbo_occultation import PACKAGE_DATA
@@ -96,33 +95,6 @@ def filter_transmission(lam_nm, lam_min_nm, lam_max_nm):
 
 # ─── Fresnel diffraction ────────────────────────────────────
 
-def fresnel_intensity_radial(r_arr_m, R_m, D_m, lam_m, n_int=800):
-    """
-    Fresnel diffraction pattern of a circular opaque disk.
-    Uses Lommel–Hankel integral form.
-    """
-
-    # Fresnel scale
-    F = np.sqrt(lam_m * D_m / 2.0)
-
-    r_F = r_arr_m / F
-    R_F = R_m / F
-
-    # Integration grid
-    t = np.linspace(0, R_F, n_int)
-    dt = t[1] - t[0]
-
-    intensity = np.zeros_like(r_arr_m)
-
-    for i, rF in enumerate(r_F):
-        integrand = t * j0(np.pi * t * rF) * np.exp(1j * np.pi * t**2 / 2)
-        u_disk = -1j * np.exp(1j * np.pi * rF**2 / 2) * 2 * np.pi * np.sum(integrand) * dt
-        U = 1 - u_disk
-        intensity[i] = np.abs(U)**2
-
-    return intensity
-
-
 def lommel_U(n, mu, nu, iterations=40):
     """
     Evaluate the Lommel function U_n(mu, nu) used in Fresnel diffraction
@@ -138,9 +110,10 @@ def lommel_U(n, mu, nu, iterations=40):
 
     where J_m is the Bessel function of the first kind of order m.
 
-    IMPORTANT: This series converges only when mu/nu < 1. The calling
-    function (intensity) is responsible for passing arguments in the
-    correct order depending on the geometric region (see intensity() below).
+    IMPORTANT: pass the smaller radius as mu (mu/nu <= 1). For mu/nu < 1 the
+    powers make the series converge fast; at mu/nu = 1 it still converges, through
+    the decay of J_m(z) once m > z, so it then needs more than z / 2 terms
+    (fresnel_point_intensity chooses them).
 
     Parameters
     ----------
@@ -175,55 +148,6 @@ def lommel_U(n, mu, nu, iterations=40):
     )
 
 
-def _lommel_U0_edge(rho):
-    """
-    Evaluate U_0 at the geometric shadow edge (r ≈ rho) using the
-    Fresnel-integral form.
-
-    At the shadow edge the standard Lommel series (lommel_U) is poorly
-    conditioned because mu/nu → 1, making the series converge very slowly.
-    This closed-form expression avoids that problem.
-
-    Definition:
-        U_0(rho) = 0.5 * [cos(pi * rho^2) + J_0(pi * rho^2)]
-
-    Parameters
-    ----------
-    rho : float or array_like
-        Disk radius in Fresnel units (= r at the edge, since r ≈ rho).
-
-    Returns
-    -------
-    float or ndarray
-        Value of U_0 at the shadow edge.
-    """
-    return 0.5 * (np.cos(np.pi * rho**2) + jn(0, np.pi * rho**2))
-
-
-def _lommel_U1_edge(rho):
-    """
-    Evaluate U_1 at the geometric shadow edge (r ≈ rho) using the
-    Fresnel-integral form.
-
-    Companion to _lommel_U0_edge; together they give the intensity at
-    the edge as U_0^2 + U_1^2.
-
-    Definition:
-        U_1(rho) = 0.5 * sin(pi * rho^2)
-
-    Parameters
-    ----------
-    rho : float or array_like
-        Disk radius in Fresnel units.
-
-    Returns
-    -------
-    float or ndarray
-        Value of U_1 at the shadow edge.
-    """
-    return 0.5 * np.sin(np.pi * rho**2)
-
-
 def fresnel_point_intensity(r, rho, iterations=40):
     """
     Compute the Fresnel diffraction intensity of a monochromatic point source
@@ -237,14 +161,13 @@ def fresnel_point_intensity(r, rho, iterations=40):
 
     where D is the observer-to-screen distance and lambda the wavelength.
 
-    The solution is split into three geometric regions because the Lommel
-    series U_n(mu, nu) only converges when mu/nu < 1.  In each region the
-    arguments are ordered so that the smaller quantity is always passed as
-    mu and the larger as nu:
+    The solution is split into two geometric regions so that the ratio
+    mu/nu of the Lommel series U_n(mu, nu) never exceeds 1: the smaller
+    quantity is always passed as mu and the larger as nu.
 
-    Region 1 — inside the geometric shadow (r < rho):
+    Region 1 — inside the geometric shadow, edge included (r <= rho):
         I = U_n(0, r, rho)^2 + U_n(1, r, rho)^2
-        (mu = r, nu = rho, so mu/nu < 1 ✓)
+        (mu = r, nu = rho, so mu/nu <= 1 ✓)
 
     Region 2 — outside the geometric shadow (r > rho):
         I = 1 + U_n(1, rho, r)^2 + U_n(2, rho, r)^2
@@ -254,9 +177,11 @@ def fresnel_point_intensity(r, rho, iterations=40):
         The leading "1" is the unobstructed wave; the remaining terms
         are the diffraction correction.
 
-    Region 3 — at the geometric shadow edge (r ≈ rho):
-        Lommel series converges too slowly; use the closed-form edge
-        expressions _lommel_U0_edge and _lommel_U1_edge instead.
+    At the edge (mu/nu -> 1) the powers of mu/nu no longer help and the
+    terms only fall off once the Bessel order n + 2k exceeds the argument
+    pi * mu * nu ~ pi * rho^2, so the number of terms grows with rho (see
+    ``iterations``). The two regions then meet continuously; the closed-form
+    band around r = rho used before 2026-12 (a ~1e-3 step) is not needed.
 
     Parameters
     ----------
@@ -266,22 +191,15 @@ def fresnel_point_intensity(r, rho, iterations=40):
     rho : float
         Radius of the opaque disk in Fresnel units.
     iterations : int, optional
-        Number of terms in the Lommel series. Default 40 is sufficient for
-        |r - rho| / rho > ~0.001. Increase if you need accuracy very close
-        to the shadow edge.
+        Minimum number of terms in the Lommel series (default 40). At least
+        ceil(pi * rho^2 / 2) + 20 are used, enough at the shadow edge for
+        any rho (40 already covers rho <~ 3.6).
 
     Returns
     -------
     ndarray
         Intensity normalised to the unobscured source flux (I/I_0).
         Values near r=0 approach 1.0 (the Poisson/Arago bright spot).
-
-    Notes
-    -----
-    * The rtol=1e-3 threshold for the edge region is a practical choice;
-      tighten it (smaller rtol) if you observe discontinuities near r=rho.
-    * For large r or rho (many Fresnel units) you may need more iterations
-      because higher-order Bessel functions decay more slowly.
 
     References
     ----------
@@ -292,19 +210,14 @@ def fresnel_point_intensity(r, rho, iterations=40):
     r = np.abs(np.asarray(r, dtype=float))
     intensity = np.zeros_like(r)
 
-    # Boolean masks for the three regions
-    at_edge    = np.isclose(r, rho, rtol=1e-03)
-    in_shadow  = np.logical_and(r < rho, ~at_edge)
-    out_shadow = np.logical_and(r > rho, ~at_edge)
+    # Terms needed at the edge: J_{n+2k}(pi rho^2) only falls off once n + 2k > pi rho^2
+    iterations = max(int(iterations), int(np.ceil(np.pi * rho ** 2 / 2.0)) + 20)
 
-    # --- Region 3: shadow edge ---
-    # Use the special closed-form U_0, U_1 to avoid slow series convergence.
-    if np.any(at_edge):
-        r_e = r[at_edge]
-        intensity[at_edge] = (_lommel_U0_edge(r_e) ** 2 + _lommel_U1_edge(r_e) ** 2)
+    in_shadow = r <= rho
+    out_shadow = ~in_shadow
 
-    # --- Region 1: inside the geometric shadow (r < rho) ---
-    # Lommel series with mu=r, nu=rho ensures mu/nu < 1.
+    # --- Region 1: inside the geometric shadow (r <= rho) ---
+    # Lommel series with mu=r, nu=rho ensures mu/nu <= 1.
     if np.any(in_shadow):
         r_i = r[in_shadow]
         intensity[in_shadow] = (

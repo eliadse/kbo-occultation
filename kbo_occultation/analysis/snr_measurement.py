@@ -31,6 +31,7 @@ import warnings
 import numpy as np
 from scipy.signal import welch
 
+from ..stats import trapz
 from ..simulation.detectability import bin_average
 from ..observations.dc_combine import load_dc_series
 from .matched_filter import compute_baseline_and_sigma
@@ -256,7 +257,6 @@ def band_noise_rms(lc: LightCurve, bands: dict, nperseg: int = 4096) -> dict:
     frac = lc.signal / np.mean(lc.signal) - 1.0
     f, pxx = welch(frac, fs=1.0 / lc.dt, window="hann", nperseg=nperseg,
                    noverlap=nperseg // 2, scaling="density")
-    trapz = getattr(np, "trapezoid", None) or np.trapz
     out = {}
     for label, (f1, f2) in bands.items():
         sel = (f >= f1) & (f <= f2)

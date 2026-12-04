@@ -8,6 +8,11 @@ coincidence between telescopes.
 This is the entry point for processing real (on-ecliptic) data when it
 arrives; on benchmark stars it measures the false-positive behavior of
 the full array pipeline.
+
+NOTE (2026-12-04): this legacy path no longer matches the calibrated search
+(``mimic.search_lightcurve``, used by ``kbo-night mimic``, ``noise_removal``
+and ``min_size``): different templates, no binning, a white-noise chi2 veto.
+See pending-fixes.md item 14 before using it for results.
 """
 
 from dataclasses import dataclass, field
@@ -203,7 +208,7 @@ def search_observation(
         templates[template_radii_m[0]][2].max() - templates[template_radii_m[0]][2].min()
     )
 
-    tolerance_s = coincidence_tolerance_s(array, kinematics, template_duration_s)
+    tolerance_s = coincidence_tolerance_s(array, kinematics)
 
     # ─── Per-telescope blind search ───
     per_telescope: Dict[str, TelescopeSearchResult] = {}

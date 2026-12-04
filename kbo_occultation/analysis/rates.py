@@ -92,7 +92,9 @@ def kbo_velocity(r_earth, r_kbo, elongation):
             [ sqrt( (r_e/r_k) * (1 - (r_e/r_k)^2 sin^2 e) ) + cos(e) ]
 
     At opposition (elongation = 180 deg) this is the maximum retrograde
-    (Earth-reflex-dominated) shadow speed, ~25 km/s near 40 AU.
+    (Earth-reflex-dominated) shadow speed, ~25 km/s near 40 AU. The bracket is
+    negative there (the motion is retrograde); the speed |v| is returned, as
+    ``kinematics.shadow_velocity_opposition`` and ``event_rate`` expect.
 
     Parameters
     ----------
@@ -103,7 +105,7 @@ def kbo_velocity(r_earth, r_kbo, elongation):
 
     Returns
     -------
-    Quantity [m/s]
+    Quantity [m/s], >= 0
     """
     r_earth = _as_quantity(r_earth, u.m, "Earth orbital radius")
     r_kbo = _as_quantity(r_kbo, u.m, "KBO orbital radius")
@@ -112,7 +114,7 @@ def kbo_velocity(r_earth, r_kbo, elongation):
     prefactor = (const.G * const.M_sun / r_earth) ** 0.5
     ratio = r_earth / r_kbo
     factor = (ratio * (1 - ratio**2 * np.sin(elongation) ** 2)) ** 0.5 + np.cos(elongation)
-    return (prefactor * factor).to(u.m / u.s)
+    return np.abs(prefactor * factor).to(u.m / u.s)
 
 
 def surface_density(diameter_break, diameter, q_s):

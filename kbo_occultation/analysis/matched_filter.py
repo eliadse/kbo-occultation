@@ -331,7 +331,16 @@ def sliding_matched_filter_snr(time: np.ndarray, signal: np.ndarray,
         ``len(signal) - M + 1``. Overrides ``normalization``. Used by the
         injection Monte Carlo to normalise every short trial slice with the
         sigma measured once on the whole uninjected series: measured on the
-        slice itself the estimate scatters ~10 % trial to trial.
+        slice itself the estimate scatters ~10 % trial to trial. With gaps
+        in ``time`` the lags are those of the gap-filled grid (see below).
+
+    Gaps (samples removed, e.g. by despike with fill="remove"): the filter
+    slides in sample steps, so the residual is put back on the uniform grid
+    of step dt with zeros (the baseline level) in the gaps; a window that
+    spans a gap then still compares each sample with the right part of the
+    template. ``data_time`` / ``residual_data`` / ``sigma`` / ``baseline`` of
+    the result are on that grid, and the empirical sigma is measured on the
+    lags centred on a real sample only (lags inside long gaps are exactly 0).
 
     Returns
     -------
@@ -358,6 +367,17 @@ def sliding_matched_filter_snr(time: np.ndarray, signal: np.ndarray,
 
     # --- matched filter: FFT cross-correlation of the detrended data with the template variation ---
     residual_data = norm_signal - 1.0
+    real = None                    # mask of the real samples on the gap-filled grid (None: no gaps)
+    residual_real = residual_data
+    steps = np.rint(np.diff(time) / dt).astype(int)
+    if steps.size and steps.max() > 1:
+        pos = np.concatenate([[0], np.cumsum(steps)])
+        grid = np.arange(pos[-1] + 1)
+        time, sigma, baseline = (np.interp(grid, pos, a) for a in (time, sigma, baseline))
+        residual_data = np.zeros(len(grid))
+        residual_data[pos] = residual_real
+        real = np.zeros(len(grid), dtype=bool)
+        real[pos] = True
     template_delta = template_resampled - 1.0
     template_norm = float(np.sqrt(np.sum(template_delta**2)))
 
@@ -377,9 +397,15 @@ def sliding_matched_filter_snr(time: np.ndarray, signal: np.ndarray,
     elif normalization == "empirical":
         window_s = sigma_window_s or detrend_window_s or 20.0 * template_duration_s
         window_samples = max(int(round(window_s / dt)), M)
-        amp_sigma = empirical_filter_sigma(correlation / template_norm, window_samples, method=sigma_method)
+        output = correlation / template_norm
+        centred = None if real is None else np.flatnonzero(real[center_offset:center_offset + n_lag])
+        if centred is None or centred.size < 3:
+            amp_sigma = empirical_filter_sigma(output, window_samples, method=sigma_method)
+        else:
+            amp_sigma = np.interp(np.arange(n_lag), centred,
+                                  empirical_filter_sigma(output[centred], window_samples, method=sigma_method))
     elif normalization == "global":
-        amp_sigma = np.full(n_lag, robust_sigma(residual_data))
+        amp_sigma = np.full(n_lag, robust_sigma(residual_real))
     elif normalization == "local_block":
         amp_sigma = sigma[center_offset:center_offset + n_lag]
     else:

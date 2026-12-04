@@ -3,7 +3,8 @@ import numpy as np
 import pytest
 
 from kbo_occultation.analysis.snr import logged_psf_containment
-from kbo_occultation.simulation.instruments import Instrument, filter_curve, _trapz
+from kbo_occultation.simulation.instruments import Instrument, filter_curve
+from kbo_occultation.stats import trapz as _trapz
 from kbo_occultation.simulation.physics import (H_CGS, T_VEGA_K, VEGA_B_MAGNITUDE, teff_from_spectral_type,
                                                 vega_photon_density)
 from astropy import units as u
@@ -207,3 +208,17 @@ def test_noise_budget_uses_yml_aperture():
         default = inst.noise_budget(8.0, 10 * u.ms)["sigma_scint"]
         explicit = inst.noise_budget(8.0, 10 * u.ms, aperture_diameter_m=d)["sigma_scint"]
         assert default == explicit
+
+
+def test_reference_tables_are_read_once_and_nsb_spectrum_is_a_copy():
+    from kbo_occultation.simulation import instruments
+
+    a = instruments.Instrument("LST")
+    a.noise_budget(8.0, 5.24 * u.ms)
+    before = instruments._read_table.cache_info()
+    a.noise_budget(8.0, 5.24 * u.ms)
+    after = instruments._read_table.cache_info()
+    assert after.hits > before.hits and after.misses == before.misses    # no file read the second time
+    nsb = a.nsb_spectrum()
+    nsb["flux"][:] = 0.0                                # must not reach the cached table
+    assert a.nsb_spectrum()["flux"].max() > 0

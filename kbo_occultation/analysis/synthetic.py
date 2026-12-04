@@ -32,7 +32,7 @@ from ..config import ORM_ARRAY, TelescopeConfig
 from ..observations.photometry import LightCurve
 from .bands import SIGNAL_BAND_HZ
 from .min_size import (FRAME_S, MinSizeConfig, NoiseProfile, RateCurve, TargetStar, noise_psd, star_radius_from_mag)
-from .spectra import _trapz
+from ..stats import trapz
 
 NPERSEG = 4096              # Welch segment of the profiles [binned samples], as measure_noise_profiles
 T0_UNIX = 1.7e9             # start time of the synthetic runs, as a logged run's unix seconds
@@ -41,29 +41,46 @@ T0_UNIX = 1.7e9             # start time of the synthetic runs, as a logged run'
 # ───────────────────────────── noise ────────────────────────────────────────
 
 def gaussian_noise(n: int, fs: float, white_psd: float, freq: Optional[np.ndarray] = None,
-                   excess: Optional[np.ndarray] = None, rng: Optional[np.random.Generator] = None) -> np.ndarray:
+                   excess: Optional[np.ndarray] = None, rng: Optional[np.random.Generator] = None,
+                   bin_samples: int = 1) -> np.ndarray:
     """
     ``n`` samples of zero-mean Gaussian noise at sample rate ``fs`` [Hz] with the one-sided PSD [1/Hz]
     ``white_psd + excess(freq)`` (``excess`` interpolated, zero above ``freq[-1]``; no power at f = 0).
     White noise of sigma s at rate fs has ``white_psd = 2 s^2 / fs``, and the level is the same after binning,
     so the noise can be generated at the frame cadence for a PSD given at the bin cadence.
+
+    ``bin_samples``: the PSD is that of the series after averaging blocks of ``bin_samples`` samples (the profiles
+    are measured on binned data). The average filters the excess by the boxcar |H(f)|^2 (0.41 at the bin
+    Nyquist), so the excess is generated divided by it; the white level needs no correction (its aliases fill
+    the boxcar's loss exactly).
     """
     rng = rng or np.random.default_rng()
     m = sfft.next_fast_len(n, real=True)
     f = sfft.rfftfreq(m, d=1.0 / fs)
     psd = np.full(len(f), float(white_psd))
     if excess is not None:
-        psd += np.interp(f, np.asarray(freq, float), np.asarray(excess, float), right=0.0)
+        add = np.interp(f, np.asarray(freq, float), np.asarray(excess, float), right=0.0)
+        if bin_samples > 1:
+            add = add / boxcar_response_sq(f, fs, bin_samples)
+        psd += add
     psd[0] = 0.0
     x = sfft.irfft(sfft.rfft(rng.standard_normal(m)) * np.sqrt(psd * fs / 2.0), n=m)
     return x[:n]
+
+
+def boxcar_response_sq(f: np.ndarray, fs: float, n: int) -> np.ndarray:
+    """|H(f)|^2 of the average of ``n`` consecutive samples at rate ``fs``; floored where it vanishes (f = k fs / n)."""
+    x = np.pi * np.asarray(f, float) / fs
+    with np.errstate(invalid="ignore", divide="ignore"):
+        h = np.where(x == 0.0, 1.0, np.sin(n * x) / (n * np.sin(x)))
+    return np.maximum(h * h, 1e-12)
 
 
 # ───────────────────────────── profiles ─────────────────────────────────────
 
 def _band_excess(profile: NoiseProfile, band_hz: Tuple[float, float] = SIGNAL_BAND_HZ) -> float:
     sel = (profile.freq >= band_hz[0]) & (profile.freq <= min(band_hz[1], profile.freq[-1]))
-    return _trapz(profile.S_excess[sel], profile.freq[sel]) if sel.sum() > 1 else 0.0
+    return trapz(profile.S_excess[sel], profile.freq[sel]) if sel.sum() > 1 else 0.0
 
 
 def _ranked_excess(profile: NoiseProfile, scaling: str = "star") -> float:
@@ -149,7 +166,9 @@ def synthetic_profile(night: str, observation: str, channel: str, mag_B: float, 
         psf_containment=reference.psf_containment if reference else 1.0,
         throughput=reference.throughput if reference else 1.0, k_B=reference.k_B if reference else None,
         clipped_fraction=0.0, live_s=0.0,
-        white_sigma=None if snr is None else float(np.sqrt(snr_dt_s / cfg.bin_dt_s) / snr))
+        white_sigma=None if snr is None else float(np.sqrt(snr_dt_s / cfg.bin_dt_s) / snr),
+        S_additive=reference.S_additive if noise == "coloured" else None,
+        variance_floor=reference.variance_floor if reference else True)
 
 
 # ───────────────────────────── stand-ins for the log's runs ─────────────────
@@ -204,7 +223,8 @@ class SyntheticObservation:
         total = noise_psd(p, self.star, self.cfg)                                  # white + excess, on p.freq
         white = float(noise_psd(p, self.star, self.cfg, theory_only=True)[0])
         rng = np.random.default_rng([self.seed, zlib.crc32(f"{self.night_name}/{self.name}/{channel}".encode())])
-        return 1.0 + gaussian_noise(self.n, 1.0 / FRAME_S, white, p.freq, total - white, rng)
+        return 1.0 + gaussian_noise(self.n, 1.0 / FRAME_S, white, p.freq, total - white, rng,
+                                    bin_samples=self.cfg.bin_samples)
 
     def lightcurve(self, channel: str, **_) -> LightCurve:
         if channel not in self._signal:

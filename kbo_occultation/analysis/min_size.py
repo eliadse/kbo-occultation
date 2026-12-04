@@ -48,14 +48,15 @@ from scipy.signal import butter, sosfreqz
 from scipy.special import ndtr
 
 from .. import config
-from ..config import (BandpassConfig, GridConfig, KBOConfig, NumericalConfig, ORM_ARRAY,
-                      StarConfig)
-from ..simulation.engine import OccultationEngine
+from ..config import BandpassConfig, KBOConfig, ORM_ARRAY
+from ..simulation.engine import OccultationEngine, template_engine
+from ..simulation.instruments import instrument_for
 from ..simulation.kinematics import ShadowKinematics, shadow_velocity_opposition
 from ..simulation.physics import AU_m, mas_to_rad, star_radius_from_mag, teff_from_spectral_type
 from .bands import SIGNAL_BAND_HZ
 from .coincidence import coincidence_tolerance_s
-from .spectra import _trapz, blockwise_welch, lightcurve_psd, matched_filter_sigma
+from ..stats import trapz
+from .spectra import blockwise_welch, lightcurve_psd
 
 FRAME_S = config.standard_sampling * config.standard_sample_duration * 1e-9   # 524.288 us
 SNR_FLOOR = 3.0                      # candidates are listed above this (noise_removal, mimic)
@@ -207,24 +208,17 @@ class MinSizeConfig:
     def tolerance_s(self) -> float:
         """Coincidence window, as the real search (coincidence_tolerance_s, isotropic baseline)."""
         v = self.velocity_mps()
-        return coincidence_tolerance_s(ORM_ARRAY, ShadowKinematics(v_rel_mps=v), 2.0 * self.x_half_m / v)
+        return coincidence_tolerance_s(ORM_ARRAY, ShadowKinematics(v_rel_mps=v))
 
 
 # ───────────────────────────── templates ────────────────────────────────────
 
 def _engine(star: TargetStar, cfg: MinSizeConfig, instrument) -> OccultationEngine:
     """Occultation engine of ``star`` seen through ``instrument.response()`` on the shared template grid."""
-    half = cfg.x_half_m
-    grid = GridConfig(half, int(round(2.0 * half / cfg.dx_m)))
-    r_star = star.angular_radius_mas * mas_to_rad * cfg.distance_au * AU_m
-    r_max = 1.2 * np.hypot(half + r_star, r_star + abs(cfg.impact_parameter_m))
-    r_max_0 = 1.2 * np.hypot(half + r_star, r_star)
-    band = BandpassConfig(*instrument.response_band())
-    # the radial grid widens with the impact parameter; its step stays the b = 0 one
-    n_r_grid = int(round(cfg.n_r_grid * r_max / r_max_0))
-    return OccultationEngine(StarConfig(star.temperature_K, star.angular_radius_mas), band, grid,
-                             NumericalConfig(n_r_grid=n_r_grid, n_star_side=cfg.n_star_side),
-                             response=instrument.response, r_max_m=r_max)
+    return template_engine(star.angular_radius_mas, star.temperature_K, BandpassConfig(*instrument.response_band()),
+                           cfg.distance_au, half_span_m=cfg.x_half_m, dx_m=cfg.dx_m, n_r_grid=cfg.n_r_grid,
+                           n_star_side=cfg.n_star_side, response=instrument.response,
+                           max_impact_m=cfg.impact_parameter_m)
 
 
 def injection_patterns(star: TargetStar, cfg: MinSizeConfig, instrument,
@@ -272,12 +266,12 @@ def bank_deltas(cfg: MinSizeConfig, mimic_cfg=None, star: Optional[TargetStar] =
     response today, so one bank serves both.
     """
     from ..simulation.kinematics import EARTH_SEMIMAJOR_AXIS_AU
-    from .mimic import MimicConfig, bank_instrument, search_templates
+    from .mimic import MimicConfig, search_templates
 
     mimic_cfg = mimic_cfg or MimicConfig()
     v_bank = shadow_velocity_opposition(mimic_cfg.distance_au + EARTH_SEMIMAJOR_AXIS_AU)
     t_fine = _fine_time(cfg)
-    instrument = bank_instrument(telescope, cfg.filter_type)
+    instrument = instrument_for(telescope, filter_type=cfg.filter_type)
     templates = (search_templates(mimic_cfg, v_bank, instrument=instrument) if star is None else
                  search_templates(mimic_cfg, v_bank, star.angular_radius_mas, star.temperature_K, instrument))
     return {radius: _binned_delta(t, intensity, t_fine, cfg) for radius, (t, intensity) in templates.items()}
@@ -313,6 +307,8 @@ class NoiseProfile:
     block_freq: Optional[np.ndarray] = None        # Hz, grid of the block PSDs
     S_excess_blocks: Optional[np.ndarray] = None   # (n_block, len(block_freq)) as S_excess; NaN = block not usable
     white_sigma: Optional[float] = None            # star-unit sigma per bin replacing the noise model's (synthetic runs)
+    S_additive: Optional[np.ndarray] = None        # 1/Hz on ``freq``: fractional PSD of the noise model's NSB level (see noise_psd)
+    variance_floor: bool = True                    # the model's white level includes the variance-estimator floor
 
     @property
     def n_block(self) -> int:
@@ -324,24 +320,24 @@ class NoiseProfile:
 
     _META = ("night", "observation", "channel", "telescope", "mag_B", "teff_K", "dt", "star_fraction",
              "star_fraction_model", "sf_source", "airmass", "psf_containment", "throughput", "k_B",
-             "clipped_fraction", "live_s", "white_sigma")
+             "clipped_fraction", "live_s", "white_sigma", "variance_floor")
 
 
 def model_budget(profile: NoiseProfile, mag_B: float, temperature_K: Optional[float],
-                 focus_gain: float = 1.0) -> dict:
+                 focus_gain: float = 1.0, filter_type: Optional[str] = None) -> dict:
     """
     ``Instrument.noise_budget`` of a star of magnitude ``mag_B`` under the conditions of ``profile``
-    (airmass with extinction, faulty-panel throughput, logged PSF, k_B of the site) at its cadence.
+    (airmass with extinction, faulty-panel throughput, logged PSF, k_B of the site) at its cadence,
+    through the optical filter ``filter_type`` (None: no filter; the same filter as the templates).
     ``focus_gain`` multiplies the star light of LST-1 (infinity focus); MAGIC is unchanged.
     """
     import astropy.units as u
-    from .snr import instrument_for
 
-    instr = instrument_for(profile.telescope, profile.k_B)
+    instr = instrument_for(profile.telescope, profile.k_B, filter_type)
     g = focus_gain if instr.telescope_type == "LST" else 1.0
     return instr.noise_budget(mag_B, profile.dt * u.s, airmass=profile.airmass, extinction=True,
                               throughput_factor=profile.throughput, temperature_K=temperature_K,
-                              psf_containment=profile.psf_containment * g)
+                              psf_containment=profile.psf_containment * g, variance_floor=profile.variance_floor)
 
 
 def _star_fraction(budget: dict) -> float:
@@ -405,7 +401,7 @@ def measure_noise_profiles(log, nights=None, cfg: Optional[MinSizeConfig] = None
                                                            (night.elog_notes or {}).get(tel.dc_key)),
                     throughput=throughput_from_faulty_panels(obs.faulty_mirrors.get(tel.dc_key), tel.dc_key),
                     k_B=k_B, clipped_fraction=np.nan, live_s=float(len(lc.time) * lc.dt))
-                budget = model_budget(profile, obs.mag_B, teff)
+                budget = model_budget(profile, obs.mag_B, teff, filter_type=night.optical_filter)
                 profile.star_fraction_model = _star_fraction(budget)
                 sf = profile.star_fraction_model
                 try:
@@ -468,6 +464,8 @@ def save_profiles(profiles: Sequence[NoiseProfile], path: str) -> None:
     arrays = {}
     for i, p in enumerate(profiles):
         arrays[f"freq_{i}"], arrays[f"exc_{i}"] = p.freq, p.S_excess
+        if p.S_additive is not None:
+            arrays[f"add_{i}"] = p.S_additive
         if p.S_excess_blocks is not None:
             arrays[f"bfreq_{i}"], arrays[f"bexc_{i}"] = p.block_freq, p.S_excess_blocks
     np.savez_compressed(path, meta=json.dumps(meta), **arrays)
@@ -478,7 +476,8 @@ def load_profiles(path: str) -> List[NoiseProfile]:
         meta = json.loads(str(z["meta"]))
         return [NoiseProfile(freq=z[f"freq_{i}"], S_excess=z[f"exc_{i}"],
                              block_freq=z[f"bfreq_{i}"] if f"bfreq_{i}" in z.files else None,
-                             S_excess_blocks=z[f"bexc_{i}"] if f"bexc_{i}" in z.files else None, **m)
+                             S_excess_blocks=z[f"bexc_{i}"] if f"bexc_{i}" in z.files else None,
+                             S_additive=z[f"add_{i}"] if f"add_{i}" in z.files else None, **m)
                 for i, m in enumerate(meta)]
 
 
@@ -515,6 +514,34 @@ def correction_gain(name: str, freq: np.ndarray, psd: np.ndarray, fs: float) -> 
     raise ValueError(f"unknown correction {name!r}")
 
 
+def _mf_terms(template_delta: np.ndarray, freq: np.ndarray, gain: Optional[np.ndarray] = None,
+              signal: Optional[np.ndarray] = None) -> Tuple[float, np.ndarray, float]:
+    """
+    The parts of ``expected_snr`` that do not depend on the noise: (numerator, weight, weight_sum), with
+    SNR = numerator / sqrt(sum(weight * psd) * fs / 2 / weight_sum) for any PSD on ``freq`` (one value per row
+    of a 2-D ``psd``). numerator is |G t|, or <G t, G s> / |G t| at the best lag for a ``signal``; weight is
+    |G t|^2 (f) G^2(f), the matched-filter weighting of ``spectra.matched_filter_sigma`` of the corrected noise.
+    """
+    n_fft = 2 * (len(freq) - 1)
+    t = np.asarray(template_delta, dtype=float)
+    if len(t) > n_fft:
+        raise ValueError(f"template ({len(t)} samples) longer than the PSD's FFT ({n_fft})")
+    g = np.ones_like(freq) if gain is None else np.asarray(gain, float)
+    t_fft = g * np.fft.rfft(t, n=n_fft)
+    t_corr = np.fft.irfft(t_fft, n=n_fft)
+    w = np.abs(np.fft.rfft(t_corr, n=n_fft)) ** 2
+    norm = float(np.linalg.norm(t_corr))
+    if signal is None:
+        numerator = norm
+    else:
+        sig = np.asarray(signal, dtype=float)
+        if len(sig) > n_fft:
+            raise ValueError(f"signal ({len(sig)} samples) longer than the PSD's FFT ({n_fft})")
+        xcorr = np.fft.irfft(np.conj(t_fft) * g * np.fft.rfft(sig, n=n_fft), n=n_fft)
+        numerator = float(np.max(xcorr)) / norm
+    return numerator, w * g ** 2, float(np.sum(w))
+
+
 def expected_snr(template_delta: np.ndarray, freq: np.ndarray, psd: np.ndarray, fs: float,
                  gain: Optional[np.ndarray] = None, signal: Optional[np.ndarray] = None) -> float:
     """
@@ -527,23 +554,8 @@ def expected_snr(template_delta: np.ndarray, freq: np.ndarray, psd: np.ndarray, 
     output is the largest correlation over lag, <G t, G s> / |G t|, over the same noise, so a
     signal equal to the template gives the matched value and any other of the same norm less.
     """
-    n_fft = 2 * (len(freq) - 1)
-    t = np.asarray(template_delta, dtype=float)
-    if len(t) > n_fft:
-        raise ValueError(f"template ({len(t)} samples) longer than the PSD's FFT ({n_fft})")
-    g = np.ones_like(freq) if gain is None else np.asarray(gain, float)
-    t_fft = g * np.fft.rfft(t, n=n_fft)
-    t_corr = np.fft.irfft(t_fft, n=n_fft)
-    sigma = matched_filter_sigma(freq, g ** 2 * np.asarray(psd, float), t_corr, fs)
-    norm = float(np.linalg.norm(t_corr))
-    if signal is None:
-        return norm / sigma
-    sig = np.asarray(signal, dtype=float)
-    if len(sig) > n_fft:
-        raise ValueError(f"signal ({len(sig)} samples) longer than the PSD's FFT ({n_fft})")
-    s_fft = g * np.fft.rfft(sig, n=n_fft)
-    xcorr = np.fft.irfft(np.conj(t_fft) * s_fft, n=n_fft)
-    return float(np.max(xcorr) / (norm * sigma))
+    numerator, weight, weight_sum = _mf_terms(template_delta, freq, gain, signal)
+    return float(numerator / np.sqrt(np.sum(weight * np.asarray(psd, float)) * (fs / 2.0) / weight_sum))
 
 
 def bank_snr(signal: np.ndarray, bank: Mapping[float, np.ndarray], freq: np.ndarray, psd: np.ndarray, fs: float,
@@ -553,14 +565,19 @@ def bank_snr(signal: np.ndarray, bank: Mapping[float, np.ndarray], freq: np.ndar
 
 
 def noise_psd(profile: NoiseProfile, star: TargetStar, cfg: MinSizeConfig, *, theory_only: bool = False,
-              focus_gain: float = 1.0, block: Optional[int] = None) -> np.ndarray:
+              focus_gain: float = 1.0, block: Optional[int] = None, budget: Optional[dict] = None) -> np.ndarray:
     """
     Noise PSD (star units, 1/Hz, on profile.freq) of ``star`` in the conditions of ``profile``: the
     white level of the noise model plus the run's excess (not in ``theory_only``). ``block`` selects
     the excess of that time block instead (on profile.block_freq). ``profile.white_sigma``, when set, replaces the
-    noise model's sigma per bin (synthetic runs at a given SNR).
+    noise model's sigma per bin (synthetic runs at a given SNR). ``profile.S_additive`` is noise that does not scale
+    with the star (VCSEL, electronics, a pedestal), as a fractional PSD of the noise model's NSB level (measured on a
+    dark patch). In star units it is ``S_additive * (nsb_photons / star_photons)**2`` of the target star, so it
+    grows as the star fades, and is not rescaled by ``excess_scaling``. ``budget``: ``model_budget`` of the same
+    profile, star and focus gain, when the caller already has it (it does not depend on the block).
     """
-    budget = model_budget(profile, star.mag_B, star.temperature_K, focus_gain)
+    if budget is None:
+        budget = model_budget(profile, star.mag_B, star.temperature_K, focus_gain, cfg.filter_type)
     freq = profile.freq if block is None else profile.block_freq
     sigma = float(budget["sigma_total"]) if profile.white_sigma is None else float(profile.white_sigma)
     psd = np.full_like(freq, 2.0 * sigma ** 2 / profile.fs)
@@ -571,7 +588,11 @@ def noise_psd(profile: NoiseProfile, star: TargetStar, cfg: MinSizeConfig, *, th
         excess = excess * (profile.star_fraction_model / _star_fraction(budget)) ** 2
     elif cfg.excess_scaling != "star":
         raise ValueError(f"unknown excess_scaling {cfg.excess_scaling!r}")
-    return psd + excess
+    psd = psd + excess
+    if profile.S_additive is not None:
+        sky_over_star = float(budget["nsb_photons"] / budget["star_photons"])
+        psd = psd + np.interp(freq, profile.freq, profile.S_additive) * sky_over_star ** 2
+    return psd
 
 
 def snr_evaluator(star: TargetStar, profile: NoiseProfile, cfg: MinSizeConfig, *, theory_only: bool = False,
@@ -591,20 +612,24 @@ def snr_evaluator(star: TargetStar, profile: NoiseProfile, cfg: MinSizeConfig, *
         warnings.warn(f"{profile.night}/{profile.observation}/{profile.channel}: time-resolved noise requested but the "
                       "profile has no block PSDs (measure_noise_profiles(blocks=True)); using one PSD for the run",
                       stacklevel=2)
-    psd = noise_psd(profile, star, cfg, theory_only=theory_only, focus_gain=focus_gain)
+    budget = model_budget(profile, star.mag_B, star.temperature_K, focus_gain, cfg.filter_type)
+    psd = noise_psd(profile, star, cfg, theory_only=theory_only, focus_gain=focus_gain, budget=budget)
     gain = correction_gain("raw" if theory_only else cfg.correction, profile.freq, psd, profile.fs)
     scale = 1.0 if theory_only else cfg.snr_scale
     if not use_blocks:
         return lambda template, signal=None: scale * expected_snr(template, profile.freq, psd, profile.fs, gain,
                                                                   signal=signal)
     gain_b = np.interp(profile.block_freq, profile.freq, gain)
-    psds_b = [None if not np.all(np.isfinite(profile.S_excess_blocks[k])) else
-              noise_psd(profile, star, cfg, focus_gain=focus_gain, block=k) for k in range(profile.n_block)]
+    usable = [k for k in range(profile.n_block) if np.all(np.isfinite(profile.S_excess_blocks[k]))]
+    psds_b = np.array([noise_psd(profile, star, cfg, focus_gain=focus_gain, block=k, budget=budget)
+                       for k in usable]).reshape(len(usable), -1)                # (n_usable, n_freq)
 
     def evaluate(template, signal=None):
-        return scale * np.array([np.nan if q is None else
-                                 expected_snr(template, profile.block_freq, q, profile.fs, gain_b, signal=signal)
-                                 for q in psds_b])
+        # only the noise changes between blocks: the template terms once, every block's sigma in one product
+        numerator, weight, weight_sum = _mf_terms(template, profile.block_freq, gain_b, signal)
+        out = np.full(profile.n_block, np.nan)
+        out[usable] = numerator / np.sqrt(psds_b @ weight * (profile.fs / 2.0) / weight_sum)
+        return scale * out
     return evaluate
 
 
@@ -865,8 +890,6 @@ def min_size_table(targets: Sequence[TargetStar], profiles: Sequence[NoiseProfil
     With ``return_efficiency`` also returns the long table of the detection probability per radius (the same keys
     without the r50 columns, plus radius_m and eff).
     """
-    from ..simulation.instruments import Instrument
-
     say = progress or (lambda m: None)
     fars = [cfg.coinc_far_per_hr, *cfg.extra_fars]
     tol = cfg.tolerance_s()
@@ -874,7 +897,7 @@ def min_size_table(targets: Sequence[TargetStar], profiles: Sequence[NoiseProfil
     runs: Dict[Tuple[str, str], List[NoiseProfile]] = {}
     for p in profiles:
         runs.setdefault((p.night, p.observation), []).append(p)
-    instruments = {kind: Instrument(kind, filter_type=cfg.filter_type, site="LaPalma") for kind in ("MAGIC", "LST")}
+    instruments = {kind: instrument_for(kind, filter_type=cfg.filter_type) for kind in ("MAGIC", "LST")}
 
     # thresholds depend only on the telescope set and the FAR
     thr_cache: Dict[tuple, Tuple[float, bool]] = {}
@@ -1041,7 +1064,7 @@ def detection_width(star: TargetStar, group: Sequence[NoiseProfile], cfg: MinSiz
             rows.append({"radius_m": r, "h_m": h, "width_m": h * float(prob[0]), "eff_eff": float(prob[0]),
                          "p_b0": float(prob[0]), "p_tail": float("nan")})
             continue
-        width = 2.0 * _trapz(prob, b)
+        width = 2.0 * trapz(prob, b)
         rows.append({"radius_m": r, "h_m": h, "width_m": width, "eff_eff": width / h, "p_b0": float(prob[0]),
                      "p_tail": float(prob[-1])})
     return pd.DataFrame(rows)
@@ -1126,9 +1149,8 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
     rate of each template, ``synthetic.rate_curves_from_candidates(by=(..., "radius_m"))``). ``bank`` is not allowed then.
     """
     from ..observations.photometry import good_time_lightcurve
-    from ..simulation.instruments import Instrument
     from ..simulation.kinematics import EARTH_SEMIMAJOR_AXIS_AU
-    from .mimic import (_template_duration, bank_instrument, bin_lightcurve, observed_star_mas, search_lightcurve,
+    from .mimic import (_template_duration, bin_lightcurve, observed_star_mas, search_lightcurve,
                         star_bank)
     from .noise_removal import (build_methods, injection_efficiency_array, reshaped_templates,
                                 shadow_direction_enu)
@@ -1150,7 +1172,7 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
                              f"differs from the injections' ({cfg.velocity_mps():.0f} m/s, MinSizeConfig.heliocentric_au)")
         mimic_cfg = replace(ccfg.mimic, template_radii_m=tuple(float(r) for r in radii), per_star_size=True)
     templates_by_ch = {p.channel: bank if bank is not None else
-                       star_bank(mimic_cfg, obs, v_bank, bank_instrument(p.telescope, cfg.filter_type)) for p in group}
+                       star_bank(mimic_cfg, obs, v_bank, instrument_for(p.telescope, filter_type=cfg.filter_type)) for p in group}
     dur = _template_duration(next(iter(templates_by_ch.values())))
     channels = [p.channel for p in group]
     lcs = {ch: obs.lightcurve(ch) for ch in channels}
@@ -1179,8 +1201,7 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
     patterns = {} if patterns is None else patterns
     for kind in {"LST" if _is_lst(p) else "MAGIC" for p in group}:
         if kind not in patterns:
-            patterns[kind] = injection_patterns(star, cfg, Instrument(kind, filter_type=cfg.filter_type,
-                                                                      site="LaPalma"), radii)
+            patterns[kind] = injection_patterns(star, cfg, instrument_for(kind, filter_type=cfg.filter_type), radii)
     ch_patterns = {p.channel: patterns["LST" if _is_lst(p) else "MAGIC"] for p in group}
     fractions = {p.channel: (p.star_fraction if sf_mode == "measured" else p.star_fraction_model) for p in group}
 
@@ -1231,7 +1252,7 @@ def timeslide_far(candidates_csv: str, log, method: str, nights=None, tolerance_
             t0, t1 = obs.time_span()
             a, b = (t0 + obs.good_time[0], t0 + obs.good_time[1]) if obs.good_time else (t0, t1)
             live, min_shift = b - a, max(5.0, 3.0 * tol)
-            if live <= 2.0 * min_shift:
+            if live < len(night.channels) * min_shift:
                 continue
             sub = df[(df["night"] == night.name) & (df["observation"] == obs.name)]
             results = [TelescopeSearchResult(
@@ -1387,11 +1408,10 @@ def predicted_snr(runs, cfg: MinSizeConfig, corrections: Sequence[str],
     with the best template of the bank (``bank_snr``), as the real search does, instead of its own (perfectly
     matched) template.
     """
-    from ..simulation.instruments import Instrument
     from .mimic import observed_star_mas
 
     cfg_r = replace(cfg, radii_m=np.asarray(radii, float), snr_scale=1.0)
-    instruments = {k: Instrument(k, filter_type=cfg.filter_type, site="LaPalma") for k in ("MAGIC", "LST")}
+    instruments = {k: instrument_for(k, filter_type=cfg.filter_type) for k in ("MAGIC", "LST")}
     rows = []
     for night, obs, group in runs:
         star = observed_target(obs, observed_star_mas(obs))
@@ -1544,7 +1564,7 @@ def excess_scaling_test(profiles: Sequence[NoiseProfile], band_hz: Tuple[float, 
     pts = []
     for p in profiles:
         sel = (p.freq >= band_hz[0]) & (p.freq <= min(band_hz[1], p.freq[-1]))
-        e = _trapz(p.S_excess[sel], p.freq[sel]) if sel.sum() > 1 else 0.0
+        e = trapz(p.S_excess[sel], p.freq[sel]) if sel.sum() > 1 else 0.0
         if e > 0.0 and 0.0 < p.star_fraction <= 1.0:
             pts.append((p.telescope, np.log(p.star_fraction), np.log(e)))
     out = []
