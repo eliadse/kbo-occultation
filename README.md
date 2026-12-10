@@ -259,7 +259,7 @@ dark-run Gaussian peak is 0.70–0.89× the dark-run mean. That gap comes from t
 DC-to-fast conversion (probably the pedestal the DC doesn't see), not from the
 estimator, so check `nsb_source` before quoting an NSB/star ratio.
 
-**Theory**, per band `B` / `V`, from `Instrument` (`simulation.instruments`):
+**Theory**, per band (`BANDS`, only `B`), from `Instrument` (`simulation.instruments`):
 - `theo_shot_<band>`: shot noise only;
 - `theo_zenith_<band>`: shot × F² + scintillation (SI units, short-exposure limit) + variance-estimator floor ((S+B)/S)² (radiometer k = 2.27), at the zenith, with the PSF containment of the logged PSF (`psf_containment`; MAGIC value read as a 39 % containment radius (σ = PSF), LST-1 as D80) and a hexagonal pixel for the NSB;
 - `theo_obs_<band>`: the same at the observation's airmass, with extinction (MODTRAN scaled to the log's k_B), times

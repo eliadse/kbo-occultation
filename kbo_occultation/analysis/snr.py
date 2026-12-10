@@ -34,10 +34,11 @@ binned cadence, on the good-time window, NSB subtracted):
 
 Theory uses the Johnson B magnitude with the CALSPEC Vega zero point, times a colour term from the
 star's T_eff (``teff_K``, from the log's spectral type; Vega colours if it has none).
-Theory columns, per band: theo_shot_<band> (shot noise only), theo_zenith_<band>
-(shot x F^2 + electronic + scintillation at the zenith), theo_obs_<band> (same at
-the observation's airmass with extinction, times the mirror area left after
-the faulty panels).
+Theory columns, per band (BANDS: only B): theo_shot_<band> (star + NSB shot noise
+only), theo_zenith_<band> (shot x F^2 + scintillation + variance-estimator floor at
+the zenith, with the star light scaled by the logged PSF's containment),
+theo_obs_<band> (same at the observation's airmass with extinction, with the star
+and NSB light scaled by the mirror area left after the faulty panels).
 """
 
 import os
@@ -314,7 +315,9 @@ def snr_report(log, nights=None, n_bins: Sequence[int] = N_BINS, bands: Sequence
 
 def plot_snr_vs_magnitude(results: pd.DataFrame, log, n_bin: int,
                           snr_types: Union[str, Sequence[str]] = ("detr", "mean_fast"),
-                          bands: Union[str, Sequence[str]] = ("B",)):
+                          bands: Union[str, Sequence[str]] = ("B",),
+                          variance_ks: Optional[Dict[str, Union[float, Dict[str, float]]]] = None,
+                          curve_kwargs: Optional[Dict[str, dict]] = None):
     """
     Measured SNR against magnitude, one panel per band with all telescopes
     together (colour = night, marker = telescope, fill style = SNR type).
@@ -322,6 +325,16 @@ def plot_snr_vs_magnitude(results: pd.DataFrame, log, n_bin: int,
     ``snr_types`` are columns of ``results`` (``detr``, ``mean_fast``,
     ``peak_comb``, ...) or theory prefixes (``theo_obs``, ``theo_zenith``,
     ``theo_shot``, resolved to ``<prefix>_<band>``). Returns the figure.
+
+    The lines are the zenith theory (``realistic_signal_to_noise_ratio``) of the
+    telescopes in ``results``. By default one per telescope type, with the
+    model's variance-estimator floor. ``variance_ks`` draws one line style per
+    entry instead, {label: k}, with k the floor's k for every telescope type
+    (0: no floor) or a {telescope name: k} dict (one line per listed
+    telescope), e.g. {"fitted k": {"MAGIC-1": 2.29, "MAGIC-2": 1.85},
+    "k = 1": 1.0, "no floor": 0.0}. ``curve_kwargs`` gives extra noise_budget
+    arguments per ``variance_ks`` label, e.g. {"no scintillation, fitted k":
+    {"scintillation": False}}.
     """
     import astropy.units as u
     import matplotlib.pyplot as plt
@@ -339,10 +352,29 @@ def plot_snr_vs_magnitude(results: pd.DataFrame, log, n_bin: int,
     bin_ms = sub["bin_ms"].iloc[0]
     night_names = list(dict.fromkeys(sub.index.get_level_values("night")))
     colors = dict(zip(night_names, plt.rcParams["axes.prop_cycle"].by_key()["color"]))
-    markers = {"MAGIC-1": "s", "MAGIC-2": "o", "LST-1": "^"}
+    # Only the telescopes present in ``results`` get a legend marker and a theory curve
+    present = set(sub.index.get_level_values("telescope"))
+    markers = {t: m for t, m in {"MAGIC-1": "s", "MAGIC-2": "o", "LST-1": "^"}.items() if t in present}
     styles = [{}, {"fill": False}, {"marker": "x"}, {"marker": "+"}]   # per SNR type
-    models = {"MAGIC": ("MAGIC-1", "grey"), "LST": ("LST-1", "k")}
+    models = {name: v for name, v in {"MAGIC": ("MAGIC-1", "grey"), "LST": ("LST-1", "k")}.items()
+              if any(t.startswith(name) for t in present)}
     mag_grid = np.linspace(5.5, 9.0, 40)
+
+    # Theory lines: (instrument telescope, colour, line style, noise_budget kwargs, legend label)
+    if variance_ks is None:
+        curves = [(tel, lc, "-", {}, f"{name} theory, zenith") for name, (tel, lc) in models.items()]
+    else:
+        tel_colors = {"MAGIC-1": "grey", "MAGIC-2": "dimgrey", "LST-1": "k"}
+        curve_kwargs = curve_kwargs or {}
+        curves = []
+        for (label, k), ls in zip(variance_ks.items(), ["-", "--", ":", "-.", (0, (5, 1, 1, 1, 1, 1))]):
+            extra = curve_kwargs.get(label, {})
+            if isinstance(k, dict):
+                curves += [(tel, tel_colors.get(tel, "grey"), ls, {"variance_k": float(kt), **extra},
+                            f"{tel} theory, {label} = {kt:.2f}") for tel, kt in k.items() if tel in present]
+            else:
+                curves += [(tel, lc, ls, {"variance_k": float(k), **extra}, f"{name} theory, {label}")
+                           for name, (tel, lc) in models.items()]
 
     def scatter(ax, x, y, tel_name, c, style):
         m = style.get("marker", markers.get(tel_name, "o"))
@@ -354,10 +386,10 @@ def plot_snr_vs_magnitude(results: pd.DataFrame, log, n_bin: int,
     fig, axes = plt.subplots(len(bands), 1, figsize=(9, 5.5 * len(bands)), squeeze=False)
     for ax, band in zip(axes[:, 0], bands):
         cols = [column(t, band) for t in snr_types]
-        for tel_example, lc in models.values():
-            instr = instrument_for(tel_example)
-            ax.plot(mag_grid, [instr.realistic_signal_to_noise_ratio(m, bin_ms * u.ms) for m in mag_grid],
-                    "-", color=lc)
+        for tel, lc, ls, kwargs, _ in curves:
+            instr = instrument_for(tel)
+            ax.plot(mag_grid, [instr.realistic_signal_to_noise_ratio(m, bin_ms * u.ms, **kwargs) for m in mag_grid],
+                    ls=ls, color=lc)
         for (night_name, obs_name, tel_name), r in sub.iterrows():
             mag = log.nights[night_name].observations[obs_name].magnitude(band)
             if mag is None:
@@ -373,7 +405,7 @@ def plot_snr_vs_magnitude(results: pd.DataFrame, log, n_bin: int,
 
         ax.set_yscale("log"); ax.invert_xaxis(); ax.grid(alpha=0.3, which="both")
         ax.set_xlabel(f"{band} magnitude"); ax.set_ylabel("SNR")
-        ax.set_title(f"{band} band, {bin_ms:.1f} ms bins")
+        ax.set_title(f"{band} band, {bin_ms:.1f} ms bins" + ("" if variance_ks is None else "; lines: theory at the zenith"))
     handles = [plt.Line2D([], [], color=c, marker="o", ls="", label=nm) for nm, c in colors.items()]
     handles += [plt.Line2D([], [], color="grey", marker=m, ls="", label=t) for t, m in markers.items()]
     for t, style in zip(snr_types, styles):
@@ -382,8 +414,7 @@ def plot_snr_vs_magnitude(results: pd.DataFrame, log, n_bin: int,
     #if show_theory and "theo_obs" not in snr_types:
     handles.append(plt.Line2D([], [], color="grey", marker="_", ms=15, ls="",
                                 label="theory at obs. airmass + mirrors"))
-    for name, (_, lc) in models.items():
-        handles += [plt.Line2D([], [], color=lc, ls="-", label=f"{name} theory, zenith")]
+    handles += [plt.Line2D([], [], color=lc, ls=ls, label=label) for _, lc, ls, _, label in curves]
     fig.legend(handles=handles, loc="lower center", ncol=5, fontsize=8)
     fig.tight_layout(rect=(0, 0.08 / len(bands) + 0.04, 1, 1))
     return fig

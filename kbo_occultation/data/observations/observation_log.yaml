@@ -79,7 +79,7 @@ nights:
         mag_B: 5.954
         mag_V: 6.024
         spectral_type: B9.5IIIp(HgMn)
-        good_time: [230, 280]
+        good_time: [200, 270]
         notes: null
         simbad_id: HD 4335 # SIMBAD
       HD-8837:
@@ -90,7 +90,7 @@ nights:
         mag_B: 6.553
         mag_V: 6.587
         spectral_type: B9IV
-        good_time: [18, 48]
+        good_time: [150, 270]
         notes: null
         simbad_id: HD 8837 # SIMBAD
       HD-22353:
@@ -101,7 +101,7 @@ nights:
         mag_B: 7.038
         mag_V: 7.008
         spectral_type: B9
-        good_time: [200, 230]
+        good_time: [200, 300]
         notes: null
         simbad_id: HD 22353 # SIMBAD
       HD-17316:
@@ -112,7 +112,7 @@ nights:
         mag_B: 7.53
         mag_V: 7.42
         spectral_type: B9
-        good_time: [300, 380]
+        good_time: [285, 380]
         notes: null
         simbad_id: HD 17316 # SIMBAD
       HD-20920:
@@ -123,7 +123,7 @@ nights:
         mag_B: 7.96
         mag_V: 8.03
         spectral_type: B8
-        good_time: [100, 250]
+        good_time: [95, 240]
         notes: null
         simbad_id: HD 20920 # SIMBAD
       dark:
@@ -134,7 +134,7 @@ nights:
         mag_B: null
         mag_V: null
         spectral_type: null
-        good_time: null
+        good_time: [210, 320]
         notes: Dark run used as the NSB reference for the night.
 
   "2026-03-08":
@@ -166,7 +166,7 @@ nights:
         mag_B: 5.998
         mag_V: 6.04
         spectral_type: B9.5IV
-        good_time: [120, 163]
+        good_time: [0, 90]
         faulty_mirrors: {m2: 12}
         notes: null
         simbad_id: HD 40626 # SIMBAD
@@ -178,7 +178,7 @@ nights:
         mag_B: 6.403
         mag_V: 6.45
         spectral_type: B9IV
-        good_time: [153, 205]
+        good_time: [75, 205]
         faulty_mirrors: {m1: 36, m2: 19}
         notes: null
         simbad_id: HD 45563 # SIMBAD
@@ -190,7 +190,7 @@ nights:
         mag_B: 6.97
         mag_V: 7.0
         spectral_type: B8
-        good_time: [101, 166]
+        good_time: [25, 166]
         faulty_mirrors: {m2: 23}
         notes: null
         simbad_id: HD 46016 # SIMBAD
@@ -221,7 +221,7 @@ nights:
         mag_B: null
         mag_V: null
         spectral_type: null
-        good_time: null
+        good_time: [0, 170]
         notes: Dark patch taken just before HD170263.
       HD170263:
         file: Spectrum_stats_500MSa_Buff_50Ohm_200mV_15min_HD170263_10002_20002_20260820T005901.npz
@@ -231,7 +231,7 @@ nights:
         mag_B: 8.62
         mag_V: 8.62
         spectral_type: B8
-        good_time: [13, 220]
+        good_time: [0, 65]
         notes: null
         simbad_id: HD 170263 # SIMBAD
       HD176914:
@@ -242,7 +242,7 @@ nights:
         mag_B: 6.927
         mag_V: 7.034
         spectral_type: B5
-        good_time: [68, 115]
+        good_time: [160, 270]
         notes: null
         simbad_id: HD 176914 # SIMBAD
       DarkPatch53:
@@ -254,7 +254,7 @@ nights:
         mag_B: null
         mag_V: null
         spectral_type: null
-        good_time: null
+        good_time: [70, 225]
         notes: null
       HD196243:
         file: Spectrum_stats_500MSa_Buff_50Ohm_200mV_15min_HD196243_10002_20002_20260820T012707.npz
@@ -264,7 +264,7 @@ nights:
         mag_B: 7.48
         mag_V: 7.59
         spectral_type: B5
-        good_time: [212, 288]
+        good_time: [100, 190]
         notes: null
         simbad_id: HD 196243 # SIMBAD
       HD199102:
@@ -275,6 +275,6 @@ nights:
         mag_B: 8.0
         mag_V: 8.02
         spectral_type: B9V
-        good_time: [52, 185]
+        good_time: [145, 275]
         notes: null
         simbad_id: HD 199102 # SIMBAD
