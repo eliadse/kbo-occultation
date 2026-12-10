@@ -1079,8 +1079,9 @@ def detection_width(star: TargetStar, group: Sequence[NoiseProfile], cfg: MinSiz
 # (5 single-channel runs) + 2026-03-08 + 2026-08-19 (7 runs x 3 channels), 26 run-channels, 50 trials x 12 radii
 # (50-400 m), measured star fraction. Per-run-channel scale range 0.74-1.37 (whitened), 0.71-1.13 (butter_1),
 # 0.37-1.23 (raw); the likelihood fit on the detections gives 1.15 / 1.02 / 0.63 (whitened / butter_1 / raw).
-SNR_CALIBRATION: Dict[str, Tuple[float, float]] = {"whitened": (1.072, 1.174), "raw": (0.655, 1.774),
-                                                   "butter_1": (0.971, 1.221)}
+# SNR_CALIBRATION refreshed 2026-12-10 by examples/studies/refresh_good_time.py after good_time edits
+SNR_CALIBRATION: Dict[str, Tuple[float, float]] = {"whitened": (1.035, 1.114), "raw": (0.76, 1.623),
+                                                   "butter_1": (0.966, 1.483)}
 # SNR_CALIBRATION_STATIONARY is for one PSD per run (time_resolved=False; step 2, 2026-11-12: 2026-03-08 +
 # 2026-08-19, 21 run-channels, per-run range 0.67-1.65 (whitened), 0.89-1.58 (butter_1), 0.87-6.5 (raw)). Its spread
 # is 1.5-6 times larger than the time-resolved one, and HD170263 is 38-42 % too pessimistic with it.

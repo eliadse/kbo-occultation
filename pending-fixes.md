@@ -1,6 +1,6 @@
 # Pending fixes
 
-Open items in the package and the SNR analysis, as of 2026-12-01. Each item lists where the problem
+Open items in the package and the SNR analysis, as of 2026-12-10. Each item lists where the problem
 lives and what a fix would do. The completed items of `photon-zeropoint-future-fixes.md` (now deleted) are
 recorded in the git history (commits `8161b09`, `7d90d42`).
 
@@ -111,3 +111,39 @@ recorded in the git history (commits `8161b09`, `7d90d42`).
       ±60 s window, exact for affine corrections).
     - Fix: rebuild `search_observation` on `mimic.star_bank` + `search_lightcurve`, and the array efficiency on
       `noise_removal.injection_efficiency_array` + `min_size.measured_efficiency`; or deprecate the legacy path.
+
+## Noise model (2026-12-04 audit of `Instrument.noise_budget`)
+
+Two more items of that audit are done (measured star fraction in the floor of `theo_obs`, faulty panels dim the star
+only). Items 3 (floor on LST-1), 5 (wind speed) and 7 (shot factor) above belong to the same audit.
+
+15. **Variance-estimator k is set by the pulse shape; measure it per telescope** (`RADIOMETER_K`,
+    `variance_estimator_k_per_telescope`).
+    - k = Σ_τ ρ(τ)² of the single-pulse autocorrelation at the 2 ns sampling lags (Monte Carlo of the std² proxy,
+      2¹⁸ × 2 ns: relative variance = ⟨A⁴⟩/⟨A²⟩²/N_pe + 2k/N, to ±10 %). A Gaussian pulse of FWHM 3 ns gives
+      k = 1.6, 4.3 ns gives 2.27 (the value used), 6 ns gives 3.2. Reading 110 MHz as a −3 dB single-pole
+      bandwidth would give 1.45. So 250 MHz / 110 MHz is not a derivation.
+    - MAGIC measurements disagree: the per-frame fit (0.4 %) gives k ≈ 2.0–2.3, the photon-transfer floor
+      (0.47–0.57 %) gives k ≈ 2.9–4.3. LST-1's fast chain (VCSEL link) has no reason to share MAGIC's k (see item 3).
+    - The floor is the largest term of the white variance at every B for both telescopes (53–64 % MAGIC,
+      72–78 % LST at 5.24 ms), and σ ∝ √k, so this is the largest parameter uncertainty left.
+    - Fix: per telescope, fit k from the frame-to-frame scatter (`snr_measurement.frame_noise`) against signal level on
+      bright, quiet runs (the floor is the part that does not shrink with the star's brightness), or compute it from a
+      recorded single-pulse shape; store the values in `variance_estimator_k_per_telescope`.
+      Check them against the photon-transfer floors of item 8.
+
+16. **Scintillation is added as white noise, but its power is red** (`scintillation_variance`,
+    `noise_budget`, `min_size.noise_psd`).
+    - The short-exposure σ (MAGIC ~1·10⁻³, LST ~7·10⁻⁴ at 5 ms, X = 1.2) is a total variance. The aperture-averaged
+      temporal spectrum of a frozen Kolmogorov layer (D = 17 and 23 m, h = 3–12 km, v = 8–35 m/s) has its median at
+      0.15–0.85 Hz and holds 36–84 % of its variance in the 0.2–25 Hz signal band (the white assumption puts 26 %
+      there), and only 4–15 % above 3 Hz (white: 23 %).
+    - Harmless for `detr` comparisons, which need the total variance. Wrong where the white level is used as a
+      spectrum: `noise_psd(theory_only=True)`, white synthetic runs, and the white level subtracted from the measured
+      PSD to get `S_excess` (the red part of the scintillation is then counted as excess, and the white level is too high
+      above a few Hz).
+    - It cannot be the measured 1–4 % noise at 0.1–1 Hz (σ ~ 0.1 %).
+    - Fix: return the scintillation as a PSD (aperture filter 2J₁(x)/x with x = kD/2, Fresnel filter sin²(k²h/2k_wave),
+      wind v of item 5) next to the white part; `noise_psd` adds it per frequency, and `measure_noise_profiles`
+      subtracts the white part (shot + floor) plus this red part. Depends on the wind speed and the turbulence height
+      (item 5), so settle that first or expose them as parameters.
