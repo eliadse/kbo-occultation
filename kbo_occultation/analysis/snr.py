@@ -37,8 +37,9 @@ star's T_eff (``teff_K``, from the log's spectral type; Vega colours if it has n
 Theory columns, per band (BANDS: only B): theo_shot_<band> (star + NSB shot noise
 only), theo_zenith_<band> (shot x F^2 + scintillation + variance-estimator floor at
 the zenith, with the star light scaled by the logged PSF's containment),
-theo_obs_<band> (same at the observation's airmass with extinction, with the star
-and NSB light scaled by the mirror area left after the faulty panels).
+theo_obs_<band> (same at the observation's airmass with extinction; the mirror area left after the
+faulty panels scales the star light only, not the sky, and the floor uses the run's measured star
+fraction ``star_fraction`` when there is one: ``floor_source`` says which).
 """
 
 import os
@@ -116,7 +117,9 @@ def nsb_table(log, nights=None, n_bin: int = N_BINS[0], lcs: Optional[LightCurve
     / mean(on-target DC); without a DC report the other units are NaN.
     ``nsb_default_fast`` and ``nsb_default_dc`` give the default in both units
     whatever ``units`` is (``nsb_default_err_fast``: its error, the dark-run one
-    or 0), and the ``units`` column records the choice.
+    or 0), and the ``units`` column records the choice. ``star_fraction`` is the
+    measured S / (S + NSB) of the run, 1 - nsb_default_fast / star_mean (NaN if the
+    NSB is missing or the value is outside (0, 1]).
     """
     if units not in ("dc", "fast"):
         raise ValueError(f"units must be 'dc' or 'fast', got {units!r}")
@@ -169,6 +172,8 @@ def nsb_table(log, nights=None, n_bin: int = N_BINS[0], lcs: Optional[LightCurve
                     row["nsb_default_dc"], row["nsb_source"] = row[f"nsb_{src}"], src
                     row["nsb_default_fast"] = row["nsb_default_dc"] * scale
                 row["nsb_default_err_fast"] = row["nsb_dark_err"] if row["nsb_source"] == "dark" else 0.0
+                sf = 1.0 - row["nsb_default_fast"] / row["star_mean"]
+                row["star_fraction"] = float(sf) if np.isfinite(sf) and 0.0 < sf <= 1.0 else np.nan
                 if units == "dc":
                     row.update({c: row[c] / scale for c in NSB_FAST_COLUMNS})
                 else:
@@ -252,12 +257,17 @@ def logged_psf_containment(instr, psf_mm) -> float:
 
 
 def theoretical_snr_table(measured: pd.DataFrame, log, conditions: pd.DataFrame,
-                          bands: Sequence[str] = BANDS) -> pd.DataFrame:
+                          bands: Sequence[str] = BANDS, nsb: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """
     Theoretical SNR for every row of ``measured_snr_table`` (same index):
     theo_shot/zenith/obs_<band> (see the module docstring), plus the airmass
     and mirror_throughput used for theo_obs. The faulty panels are the
-    observation's own ``faulty_mirrors`` (the night's value unless overridden).
+    observation's own ``faulty_mirrors`` (the night's value unless overridden); they dim the star
+    only (``star_throughput``), not the sky.
+
+    With ``nsb`` (``nsb_table``), the variance-estimator floor of theo_obs uses the run's measured star
+    fraction S / (S + NSB) instead of the model's (``star_fraction`` column; ``floor_source`` is "measured",
+    or "model" where the run has none). theo_zenith stays the pure model.
     """
     import astropy.units as u
 
@@ -274,9 +284,14 @@ def theoretical_snr_table(measured: pd.DataFrame, log, conditions: pd.DataFrame,
             if "airmass_mean" in conditions else np.nan
         tb = row["bin_ms"] * u.ms
         teff = teff_from_spectral_type(obs.spectral_type)
+        sf = float(nsb["star_fraction"].get((night_name, obs_name, tel_name), np.nan)) \
+            if nsb is not None and "star_fraction" in nsb else np.nan
+        sf = sf if np.isfinite(sf) else None
         out = {"night": night_name, "observation": obs_name, "telescope": tel_name, "n_bin": n_bin,
                "airmass": airmass, "mirror_throughput": throughput,
-               "teff_K": np.nan if teff is None else teff, "psf_containment": psf}
+               "teff_K": np.nan if teff is None else teff, "psf_containment": psf,
+               "star_fraction": np.nan if sf is None else sf,
+               "floor_source": "model" if sf is None else "measured"}
         for band in bands:
             mag = obs.magnitude(band)
             if mag is None:
@@ -285,8 +300,8 @@ def theoretical_snr_table(measured: pd.DataFrame, log, conditions: pd.DataFrame,
             out[f"theo_zenith_{band}"] = instr.realistic_signal_to_noise_ratio(mag, tb, temperature_K=teff, psf_containment=psf)
             if np.isfinite(airmass):
                 out[f"theo_obs_{band}"] = instr.realistic_signal_to_noise_ratio(
-                    mag, tb, airmass=airmass, extinction=True, throughput_factor=throughput,
-                    temperature_K=teff, psf_containment=psf)
+                    mag, tb, airmass=airmass, extinction=True, star_throughput=throughput,
+                    temperature_K=teff, psf_containment=psf, star_fraction=sf)
         rows.append(out)
     return pd.DataFrame(rows).set_index(["night", "observation", "telescope", "n_bin"])
 
@@ -305,7 +320,7 @@ def snr_report(log, nights=None, n_bins: Sequence[int] = N_BINS, bands: Sequence
     nsb = nsb_table(log, nights, n_bins[0], lcs, include_excluded=include_excluded)
     measured = measured_snr_table(log, nights, n_bins, nsb, lcs, detrend_window_s, signal_band_hz,
                                   include_excluded=include_excluded)
-    theory = theoretical_snr_table(measured, log, conditions, bands)
+    theory = theoretical_snr_table(measured, log, conditions, bands, nsb)
     results = measured.join(theory)
     if "theo_obs_B" in results:
         results["ratio_detr_B"] = results["detr"] / results["theo_obs_B"]

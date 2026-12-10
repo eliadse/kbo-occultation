@@ -467,8 +467,7 @@ def nsb_white_level(profile) -> float:
 
     instr = instrument_for(profile.telescope, profile.k_B)
     b = instr.noise_budget(profile.mag_B, profile.dt * u.s, airmass=profile.airmass, extinction=True,
-                           throughput_factor=profile.throughput, psf_containment=1.0, scintillation=False,
-                           variance_floor=False)
+                           psf_containment=1.0, scintillation=False, variance_floor=False)
     F = instr.excess_noise_factor_per_telescope[instr.telescope_type]
     var = F ** 2 / float(b["nsb_photons"])
     if profile.variance_floor:

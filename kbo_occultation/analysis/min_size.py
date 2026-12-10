@@ -327,7 +327,7 @@ def model_budget(profile: NoiseProfile, mag_B: float, temperature_K: Optional[fl
                  focus_gain: float = 1.0, filter_type: Optional[str] = None) -> dict:
     """
     ``Instrument.noise_budget`` of a star of magnitude ``mag_B`` under the conditions of ``profile``
-    (airmass with extinction, faulty-panel throughput, logged PSF, k_B of the site) at its cadence,
+    (airmass with extinction, faulty-panel throughput on the star only, logged PSF, k_B of the site) at its cadence,
     through the optical filter ``filter_type`` (None: no filter; the same filter as the templates).
     ``focus_gain`` multiplies the star light of LST-1 (infinity focus); MAGIC is unchanged.
     """
@@ -336,7 +336,7 @@ def model_budget(profile: NoiseProfile, mag_B: float, temperature_K: Optional[fl
     instr = instrument_for(profile.telescope, profile.k_B, filter_type)
     g = focus_gain if instr.telescope_type == "LST" else 1.0
     return instr.noise_budget(mag_B, profile.dt * u.s, airmass=profile.airmass, extinction=True,
-                              throughput_factor=profile.throughput, temperature_K=temperature_K,
+                              star_throughput=profile.throughput, temperature_K=temperature_K,
                               psf_containment=profile.psf_containment * g, variance_floor=profile.variance_floor)
 
 

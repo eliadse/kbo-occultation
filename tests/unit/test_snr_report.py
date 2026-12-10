@@ -94,6 +94,44 @@ def test_nsb_table_units_and_star_peaks(white_noise_log):
         nsb_table(white_noise_log, units="volts")
 
 
+def test_nsb_table_star_fraction(white_noise_log):
+    for units in ("dc", "fast"):
+        row = nsb_table(white_noise_log, units=units).iloc[0]
+        assert row["star_fraction"] == pytest.approx(1.0 - NSB_VAR / STAR_VAR, rel=0.01)    # same in either unit
+
+
+def test_theo_obs_floor_uses_the_measured_star_fraction(white_noise_log):
+    from kbo_occultation.analysis.snr import (conditions_table, measured_snr_table, theoretical_snr_table)
+
+    nsb = nsb_table(white_noise_log, n_bin=10)
+    measured = measured_snr_table(white_noise_log, n_bins=(10,), nsb=nsb, detrend_window_s=2.0)
+    conditions = conditions_table(white_noise_log, None, False)
+
+    with_nsb = theoretical_snr_table(measured, white_noise_log, conditions, nsb=nsb).iloc[0]
+    model = theoretical_snr_table(measured, white_noise_log, conditions).iloc[0]
+    assert with_nsb["floor_source"] == "measured" and model["floor_source"] == "model"
+    assert with_nsb["star_fraction"] == pytest.approx(0.9, rel=0.01) and np.isnan(model["star_fraction"])
+    # theo_obs with the measured fraction is the model's budget with only the floor ratio replaced
+    import astropy.units as u
+    from kbo_occultation.analysis.snr import instrument_for, teff_from_spectral_type
+
+    obs = white_noise_log.nights["2026-01-01"].observations["HD-1"]
+    instr = instrument_for("MAGIC-2", 0.23)
+    kw = dict(airmass=with_nsb["airmass"], extinction=True, temperature_K=teff_from_spectral_type(obs.spectral_type),
+              psf_containment=with_nsb["psf_containment"])
+    tb = measured.iloc[0]["bin_ms"] * u.ms
+    b_model = instr.noise_budget(7.0, tb, **kw)
+    model_sf = b_model["star_photons"] / (b_model["star_photons"] + b_model["nsb_photons"])
+    assert model["theo_obs_B"] == pytest.approx(1.0 / b_model["sigma_total"])
+    expected = instr.noise_budget(7.0, tb, star_fraction=with_nsb["star_fraction"], **kw)
+    assert with_nsb["theo_obs_B"] == pytest.approx(1.0 / expected["sigma_total"])
+    # measured sky above the model's -> bigger floor -> lower SNR, and the other way round
+    assert (with_nsb["star_fraction"] < model_sf) == (with_nsb["theo_obs_B"] < model["theo_obs_B"])
+    # theo_zenith and theo_shot are the pure model either way
+    assert with_nsb["theo_zenith_B"] == pytest.approx(model["theo_zenith_B"])
+    assert with_nsb["theo_shot_B"] == pytest.approx(model["theo_shot_B"])
+
+
 DC_SCALE = 4.0
 
 

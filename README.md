@@ -262,8 +262,12 @@ estimator, so check `nsb_source` before quoting an NSB/star ratio.
 **Theory**, per band (`BANDS`, only `B`), from `Instrument` (`simulation.instruments`):
 - `theo_shot_<band>`: shot noise only;
 - `theo_zenith_<band>`: shot × F² + scintillation (SI units, short-exposure limit) + variance-estimator floor ((S+B)/S)² (radiometer k = 2.27), at the zenith, with the PSF containment of the logged PSF (`psf_containment`; MAGIC value read as a 39 % containment radius (σ = PSF), LST-1 as D80) and a hexagonal pixel for the NSB;
-- `theo_obs_<band>`: the same at the observation's airmass, with extinction (MODTRAN scaled to the log's k_B), times
-  the `mirror_throughput` left after the faulty panels.
+- `theo_obs_<band>`: the same at the observation's airmass, with extinction (MODTRAN scaled to the log's k_B). The
+  `mirror_throughput` left after the faulty panels scales the **star only** (`star_throughput`): a panel that is not
+  correctly focused still sends the diffuse sky into the pixel. The floor uses the run's **measured star fraction**
+  S / (S + NSB) (`star_fraction` column of `nsb_table`; `floor_source` is `measured`, or `model` for a run without
+  an NSB), because the floor depends only on that ratio, whatever the extra level is (more sky, a pedestal, or less
+  star light than modelled). Shot noise and scintillation keep the model photons.
 
 `ratio_detr_B = detr / theo_obs_B`.
 
@@ -596,22 +600,22 @@ table = ms.min_size_table(ms.generic_targets(), profiles, cfg, curves, focus_gai
 ms.summarize(table)
 ```
 
-**After changing good-time windows.** The noise profiles are measured on the good-time window of each run and cached in
-`outputs/min_size/profiles_<nights>.npz`. The file name holds only the nights, so `load_or_measure_profiles` keeps loading
-the old file after `good_time` is edited in `observation_log.yaml`. Refresh it in one of two ways:
+**After changing good-time windows.** The noise profiles (`outputs/min_size/profiles_<nights>.npz`) are measured on the good-time
+window of each run, but the file name holds only the nights, so `load_or_measure_profiles` keeps loading the old file; the trial
+caches, `real_candidates.csv` and the hard-coded `SNR_CALIBRATION` go stale as well. One script refreshes all of it:
 
-- delete the file(s) (`rm outputs/min_size/profiles_*.npz`): the next script, or `notebooks/synthetic_upper_limits.ipynb`
-  with `MEASURE_PROFILES = True`, measures them again (slow: it loads the light curves) and saves them under the same name;
-- force a new measurement into the same file:
+```bash
+python examples/studies/refresh_good_time.py --dry-run     # what it would save, delete and run
+python examples/studies/refresh_good_time.py               # the whole chain (hours: catalogue_min_size and the synthetic notebooks)
+python examples/studies/refresh_good_time.py --only profiles candidates calibration --candidates-only   # the core, much faster
+```
 
-  ```python
-  ms.load_or_measure_profiles(log, ["2026-03-08", "2026-08-19"], ms.MinSizeConfig(),
-                              path="outputs/min_size/profiles_2026-03-08_2026-08-19.npz", force=True, progress=print)
-  ```
-
-What was built on the old profiles is not refreshed with them: delete the cached injections of the notebook
-(`outputs/notebooks/synthetic_upper_limits/trials/`) too, and regenerate `real_candidates.csv`
-(`min_size_calibration.py` stops and says so when its live time no longer matches the log).
+It copies the plots it is about to replace (.png / .pdf only) to `outputs/good_time_snapshots/<date_time>/` together with a
+`MANIFEST.txt` (the new windows and the diff of the log), deletes the trial caches, measures the profiles again, regenerates
+`real_candidates.csv`, runs `min_size_calibration.py` and writes its `SNR_CALIBRATION` into `analysis/min_size.py`
+(`--no-patch-calibration` to skip), then `min_detectable_size.py`, `catalogue_min_size.py`, `kbo-night snr` / `mimic` and the
+notebooks (executed in place). Select stages with `--only`, `--skip`, `--from` (to resume after a failure) and `--with
+synthetic_min_size`; the log of the run is `refresh.log` in the snapshot folder. CSVs and caches are overwritten without a copy.
 
 Limitations: the thresholds are extrapolated beyond ≈ 1 telescope-hour of candidates, three nights only (two with three
 channels, short good-time windows), the stars' true radii are assumed (constant surface brightness), and nothing here
@@ -808,8 +812,9 @@ See [PATCH_NOTES.md](PATCH_NOTES.md) for the history of fixes.
   MAGIC-LST.yml values (reflectivity at 400 nm, QE at the SII centre), so MAGIC and LST have the
   same lightcurve shape and differ in area, QE, reflectivity scale and the halo factor.
 - **Per-frame noise floor**: `noise_budget` includes the variance-estimator floor
-  √(2k/N) (k = 2, N = 2¹⁸ → 0.39 % per frame, MAGIC and LST, averaging down with the
-  number of frames per bin) and an optional red-noise term `red_noise_rms` (default 0,
+  √(2k/N) (k = 2.27, N = 2¹⁸ → 0.42 % per frame, MAGIC and LST, averaging down with the
+  number of frames per bin; scaled by the level ratio (S+B+P)/S, or by 1/`star_fraction` when the measured
+  star fraction is passed) and an optional red-noise term `red_noise_rms` (default 0,
   not reduced by binning or by combining telescopes). `scint_coeff` defaults to 1.5.
 
 ---

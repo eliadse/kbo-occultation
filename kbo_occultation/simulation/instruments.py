@@ -715,7 +715,8 @@ class Instrument():
                      aperture_diameter_m=None, scint_coeff=1.5, wind_speed_ms=20.0,
                      variance_floor=True, variance_k=None, n_frame_samples=None,
                      red_noise_rms=0.0, scintillation=True, moon=False, extinction=False,
-                     throughput_factor=1.0, temperature_K=None, psf_containment=1.0):
+                     throughput_factor=1.0, temperature_K=None, psf_containment=1.0,
+                     star_throughput=1.0, star_fraction=None):
         """
         Per-sample fractional-flux noise budget for a star of apparent
         `magnitude` observed at cadence `time_binning`.
@@ -786,9 +787,20 @@ class Instrument():
             computed at the zenith, as before.
         throughput_factor : float
             Extra multiplicative efficiency applied to both the star and the
-            NSB photons, e.g. the fraction of mirror area left when some
-            panels are faulty, or a measured cloud transmission. Not to the
-            electronic pedestal.
+            NSB photons: light lost before the pixel whatever its source, e.g. mirror
+            area that is missing or covered, or a measured cloud transmission. Not to
+            the electronic pedestal.
+        star_throughput : float
+            Extra efficiency applied to the star photons only, e.g. the fraction of
+            mirror area left when some panels are not correctly focused
+            (``throughput_from_faulty_panels``): a mispointed panel still sends the
+            diffuse sky into the pixel, so the NSB is not dimmed (same reasoning as
+            psf_containment and the halo).
+        star_fraction : float, optional
+            Measured S / (S + B + P) of the run. When given, the variance-estimator floor uses
+            (1 / star_fraction)**2 instead of the model's ((S + B + P) / S)**2: the floor depends
+            only on that ratio, whatever the extra level is (more sky, a pedestal, or less star
+            light than modelled). The shot term keeps the model photons.
         temperature_K : float, optional
             Effective temperature of the star, for the colour term of star_photon_rate
             (default: Vega colours, B - V = 0). See physics.teff_from_spectral_type.
@@ -825,7 +837,7 @@ class Instrument():
         B = self.number_nsb_photons(moon=moon) * time_binning.to('ns').value
         # Electronic, so not scaled by throughput_factor (mirror area, clouds): only light is.
         P = pedestal_pe_per_ns * time_binning.to('ns').value
-        S = S * throughput_factor * psf_containment
+        S = S * throughput_factor * star_throughput * psf_containment
         B = B * throughput_factor
 
         # Fractional variances (relative to the star signal S), combined
@@ -845,7 +857,8 @@ class Instrument():
             n = self.variance_estimator_n_samples if n_frame_samples is None else n_frame_samples
             frame_s = FRAME_SAMPLES_DURATION_S
             n_frames = max(1.0, time_binning.to('s').value / frame_s)
-            var_floor = 2.0 * k / n / n_frames / ntels * ((S + B + P) / S) ** 2
+            level_ratio = (S + B + P) / S if star_fraction is None else 1.0 / star_fraction
+            var_floor = 2.0 * k / n / n_frames / ntels * level_ratio ** 2
         var_red = red_noise_rms ** 2
 
         sigma_total = np.sqrt(var_shot + var_scint + var_floor + var_red)
@@ -868,8 +881,8 @@ class Instrument():
 
         Same required arguments as signal_to_noise_ratio; extra keyword
         arguments (airmass, scint_coeff, excess_noise_factor, pedestal_pe_per_ns, psf_containment,
-        aperture_diameter_m, scintillation, moon, extinction, throughput_factor,
-        temperature_K)
+        aperture_diameter_m, scintillation, moon, extinction, throughput_factor, star_throughput,
+        star_fraction, temperature_K)
         are forwarded to noise_budget.
         """
         budget = self.noise_budget(magnitude, time_binning, ntels=ntels, **kwargs)

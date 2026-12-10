@@ -75,6 +75,35 @@ def test_noise_budget_new_options_default_to_old_result():
     assert half["star_photons"] == pytest.approx(0.5 * tel.noise_budget(7.0, 5 * u.ms)["star_photons"])
 
 
+def test_star_throughput_dims_the_star_not_the_sky():
+    tel = Instrument("MAGIC", site="LaPalma")
+    base = tel.noise_budget(8.0, 5 * u.ms)
+    star_only = tel.noise_budget(8.0, 5 * u.ms, star_throughput=0.5)
+    both = tel.noise_budget(8.0, 5 * u.ms, throughput_factor=0.5)
+    assert star_only["star_photons"] == pytest.approx(0.5 * base["star_photons"])
+    assert star_only["nsb_photons"] == pytest.approx(base["nsb_photons"])
+    assert both["star_photons"] == pytest.approx(0.5 * base["star_photons"])
+    assert both["nsb_photons"] == pytest.approx(0.5 * base["nsb_photons"])
+    # fewer star photons over the same sky: noisier than dimming both
+    assert star_only["sigma_total"] > both["sigma_total"] > base["sigma_total"]
+
+
+def test_measured_star_fraction_sets_the_floor_ratio():
+    tel = Instrument("MAGIC", site="LaPalma")
+    base = tel.noise_budget(8.0, 5 * u.ms)
+    model_sf = base["star_photons"] / (base["star_photons"] + base["nsb_photons"])     # P = 0
+    same = tel.noise_budget(8.0, 5 * u.ms, star_fraction=model_sf)
+    assert same["sigma_floor"] == pytest.approx(base["sigma_floor"])
+    assert same["sigma_total"] == pytest.approx(base["sigma_total"])
+
+    worse = tel.noise_budget(8.0, 5 * u.ms, star_fraction=0.5 * model_sf)
+    assert worse["sigma_floor"] == pytest.approx(2.0 * base["sigma_floor"])
+    for term in ("sigma_shot", "sigma_scint", "star_photons", "nsb_photons"):      # only the floor moves
+        assert worse[term] == pytest.approx(base[term])
+    assert tel.noise_budget(8.0, 5 * u.ms, star_fraction=None)["sigma_total"] == pytest.approx(base["sigma_total"])
+    assert tel.noise_budget(8.0, 5 * u.ms, star_fraction=0.5 * model_sf, variance_floor=False)["sigma_floor"] == 0.0
+
+
 def test_observation_log_files_exist():
     log = load_observation_log()
     for obs in log.all_observations():
