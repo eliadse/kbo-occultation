@@ -163,7 +163,7 @@ STAGES = [
     Stage("snr", "kbo-night snr --plot", [(OUT / "snr", False)], command=cli("snr", "--plot")),
     Stage("mimic", "kbo-night mimic", [(OUT / "mimic" / "all", False)], command=cli("mimic")),
     nb_stage("nb_simple_lst", "simple_LST_synthetic_PSDs", "simple_LST_synthetic_PSDs"),
-    nb_stage("nb_psd_flattening", "psd_flattening_comparison", "psd_flattening_comparison"),
+    nb_stage("nb_psd_flattening", "psd_flattening_comparison", None, snapshot_cwd=True),
     nb_stage("nb_synthetic", "synthetic_upper_limits", "synthetic_upper_limits", trials=True),
     nb_stage("nb_synthetic_4lst", "synthetic_upper_limits_4LSTs", "synthetic_upper_limits_4LSTs", trials=True),
     nb_stage("nb_baseline", "baseline_study", "baseline_study"),

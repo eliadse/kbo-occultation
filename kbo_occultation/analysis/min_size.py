@@ -346,10 +346,12 @@ def _star_fraction(budget: dict) -> float:
 
 def measure_noise_profiles(log, nights=None, cfg: Optional[MinSizeConfig] = None, *,
                            include_excluded: bool = False, lcs=None, nperseg: int = 4096, blocks: bool = True,
+                           good_time: bool = True,
                            progress: Optional[Callable[[str], None]] = None) -> List[NoiseProfile]:
     """
     One NoiseProfile per (star run, channel) of the selected nights: the run is cropped to its
-    good-time window, binned (``cfg.bin_samples``), and its Welch PSD converted to star units.
+    good-time window (the whole run with ``good_time=False``, for studies of the discarded time),
+    binned (``cfg.bin_samples``), and its Welch PSD converted to star units.
     ``nperseg`` is the segment length in binned samples (4096 = 21 s, 0.05 Hz resolution).
     With ``blocks`` the run is also cut into blocks of about ``cfg.block_s`` (the search's sigma window) and
     each block gets its own median-Welch excess PSD (``S_excess_blocks``), for ``cfg.time_resolved``.
@@ -386,8 +388,8 @@ def measure_noise_profiles(log, nights=None, cfg: Optional[MinSizeConfig] = None
             for ch in night.channels:
                 tel = night.telescope(ch)
                 try:
-                    lc = bin_lightcurve(good_time_lightcurve(lcs[(night.name, obs.name, ch)], obs.good_time),
-                                        cfg.bin_samples)
+                    lc = bin_lightcurve(good_time_lightcurve(lcs[(night.name, obs.name, ch)],
+                                                             obs.good_time if good_time else None), cfg.bin_samples)
                     freq, psd = lightcurve_psd(lc, nperseg)
                 except (KeyError, ValueError) as e:
                     say(f"{night.name} {obs.name} {ch}: skipped ({e})")

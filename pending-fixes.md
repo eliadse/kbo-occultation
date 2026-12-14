@@ -91,6 +91,16 @@ recorded in the git history (commits `8161b09`, `7d90d42`).
 13. **High-pass default** (`config.HIGHPASS_CUTOFF_HZ = 3.0`). Re-run
    `examples/studies/noise_removal_comparison.py` with more nights before changing it: the current ranking
    rests on 0.73 telescope-hours.
+17. **Search σ / baseline defaults** (`MimicConfig.sigma_method = "blocks"`, `baseline_method = "median"`; added 2026-12-14).
+   - The full-run noise-removal study (`noise-removal-full-run-plan.md`) uses `sigma_method="sliding"` (16 s = 20 template
+     durations) and `baseline_method="clipped_triangle"` as notebook parameters; the defaults are unchanged, so `kbo-night mimic`,
+     `min_size` and the old comparison still use the blocks σ and the median baseline.
+   - The case for sliding comes from `notebooks/sigma_estimator_study.ipynb` and `notebooks/baseline_study.ipynb` (2026-11-20).
+     Before switching the defaults, check that those tests still hold with what was learned since. For example: they ran on the
+     good-time windows only, with the model star fraction, without the χ² cut, before LST-1 was dropped as wrong and before the
+     full-run excursion results.
+   - If they hold: switch the defaults, re-run mimic and the min-size calibration (`refresh_good_time.py` chain), and update
+     `SNR_CALIBRATION`.
 
 ## Legacy search path
 
