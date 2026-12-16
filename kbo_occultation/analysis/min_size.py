@@ -205,10 +205,10 @@ class MinSizeConfig:
     def velocity_mps(self) -> float:
         return shadow_velocity_opposition(self.heliocentric_au)
 
-    def tolerance_s(self) -> float:
+    def tolerance_s(self, array=ORM_ARRAY) -> float:
         """Coincidence window, as the real search (coincidence_tolerance_s, isotropic baseline)."""
         v = self.velocity_mps()
-        return coincidence_tolerance_s(ORM_ARRAY, ShadowKinematics(v_rel_mps=v))
+        return coincidence_tolerance_s(array, ShadowKinematics(v_rel_mps=v))
 
 
 # ───────────────────────────── templates ────────────────────────────────────
@@ -1129,7 +1129,7 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
                   n_trials: Optional[int] = None, seed: int = 0, bank=None,
                   patterns: Optional[dict] = None,
                   full_candidates: Optional[list] = None,
-                  matched: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+                  matched: bool = False, array=ORM_ARRAY) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Array injections of one run and one correction (``noise_removal.injection_efficiency_array``).
 
@@ -1150,6 +1150,7 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
     template alone: the injections of radius R, and the blind search of the uninjected run, which is done once per
     radius (``full_candidates`` rows carry the template radius, ``run_calib`` has a ``radius_m`` column: the false-alarm
     rate of each template, ``synthetic.rate_curves_from_candidates(by=(..., "radius_m"))``). ``bank`` is not allowed then.
+    ``array``: the telescope array whose positions give the shadow delays (``config.LST_ARRAY`` for the 4-LST studies).
     """
     from ..observations.photometry import good_time_lightcurve
     from ..simulation.kinematics import EARTH_SEMIMAJOR_AXIS_AU
@@ -1217,7 +1218,7 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
     rng = np.random.default_rng([seed, zlib.crc32(f"{night.name}/{obs.name}/{name}/{sf_mode}".encode())])
     trial_rows, cand_rows = injection_efficiency_array(
         lcs, methods, ch_patterns, bank_m, dur, cfg.velocity_mps(), fractions, obs.good_time, ccfg, rng,
-        list(radii), direction_enu=direction, corrected_full=corrected, matched=matched)
+        list(radii), direction_enu=direction, corrected_full=corrected, matched=matched, array=array)
     return (pd.DataFrame([{**key, **r} for r in trial_rows]), pd.DataFrame([{**key, **r} for r in cand_rows]),
             pd.DataFrame(calib_rows))
 
@@ -1395,6 +1396,91 @@ def measured_efficiency(trials: pd.DataFrame, cands: pd.DataFrame, thresholds: p
     rows = [{**dict(zip(_RUN, kk[:4])), "radius_m": kk[4], "config": kk[5], "far_per_hr": kk[6],
              "threshold": thr_at(kk[6], kk[5], kk[4]), "n": n, "hits": hits[kk], "eff": hits[kk] / n,
              "eff_err": _binomial_err(hits[kk], n)} for kk, n in count.items()]
+    return pd.DataFrame(rows)
+
+
+def efficiency_vs_threshold(trials: pd.DataFrame, cands: pd.DataFrame, s_grid: Sequence[float], k: int,
+                            tolerance_s: float) -> pd.DataFrame:
+    """
+    Fraction of the injections detected by ``k`` of the channels at each common per-telescope threshold of ``s_grid``
+    (the matching of ``measured_efficiency``: ``match_coincidences(min_ntel=k)`` of the candidates >= s, an event within
+    ``tolerance_s`` of the injection time), per radius, pooled over runs. ``k == 1`` needs a candidate >= s in any
+    single channel. Rows: radius_m, threshold, n, hits, eff, eff_err. ``trials`` / ``cands`` are the tables of
+    ``calibrate_run`` (matched search: candidates carry the template ``radius_m`` of the injection).
+    """
+    from .coincidence import TelescopeSearchResult, match_coincidences
+    from .matched_filter import Candidate
+
+    if trials.empty:
+        return pd.DataFrame()
+    s_grid = np.asarray(sorted(float(s) for s in s_grid))
+    grp_cols = _RUN + ["radius_m", "trial"]
+    t0s = trials.groupby(grp_cols)["t0_s"].mean()
+    chans = trials.groupby(_RUN)["channel"].agg(lambda c: sorted(set(c)))
+    cand_by = {key: (g["channel"].to_numpy(), g["snr"].to_numpy(), g["time_s"].to_numpy(), g["chi2_reduced"].to_numpy())
+               for key, g in cands.groupby(grp_cols)} if len(cands) else {}
+    empty = (np.array([], dtype=object), np.array([]), np.array([]), np.array([]))
+    if k > min(len(c) for c in chans):
+        raise ValueError(f"k={k} but a run has fewer channels")
+    by_radius: Dict[float, np.ndarray] = {}
+    count: Dict[float, int] = {}
+    for key, t0 in t0s.items():
+        radius = key[4]
+        channels = chans[key[:4]]
+        ch_arr, snr_arr, t_arr, chi_arr = cand_by.get(key, empty)
+        ok = np.zeros(len(s_grid), dtype=bool)
+        if len(snr_arr):
+            for i, s in enumerate(s_grid):
+                if s > snr_arr.max():
+                    break                                              # nothing above s: not detected at any larger s
+                if k == 1:
+                    ok[i] = True
+                    continue
+                res = []
+                for ch in channels:
+                    m = (ch_arr == ch) & (snr_arr >= s)
+                    res.append(TelescopeSearchResult(
+                        ch, ch, [Candidate(time_s=float(t), snr=float(q), chi2_reduced=float(c))
+                                 for t, q, c in zip(t_arr[m], snr_arr[m], chi_arr[m])], 0.0, 0.0))
+                ok[i] = any(abs(e.time_s - t0) <= tolerance_s for e in match_coincidences(res, tolerance_s, k))
+                if not ok[i]:
+                    break                                              # candidates only drop out as s rises
+        by_radius[radius] = by_radius.get(radius, 0) + ok.astype(int)
+        count[radius] = count.get(radius, 0) + 1
+    rows = []
+    for radius, h in by_radius.items():
+        n = count[radius]
+        rows.extend({"radius_m": radius, "threshold": float(s), "n": n, "hits": int(x), "eff": x / n,
+                     "eff_err": _binomial_err(int(x), n)} for s, x in zip(s_grid, h))
+    return pd.DataFrame(rows)
+
+
+def threshold_at_efficiency(eff_table: pd.DataFrame, level: float = 0.9) -> pd.DataFrame:
+    """
+    Per radius, the highest common threshold at which the efficiency is still >= ``level`` (linear interpolation
+    between grid points) from ``efficiency_vs_threshold``, and the range [s_lo, s_hi] where the binomial 1-sigma
+    band reaches ``level`` (the thresholds at which eff + err and eff - err cross it). nan when ``level`` is not
+    reached even at the lowest threshold (the efficiency there is below ``level``). ``saturated`` is True when the
+    efficiency never falls below ``level`` on the grid (``s_level`` is then only the grid's upper edge: extend it).
+    """
+    rows = []
+    for radius, g in eff_table.groupby("radius_m"):
+        g = g.sort_values("threshold")
+        s = g["threshold"].to_numpy()
+
+        def cross(y):
+            if y[0] < level:
+                return float("nan")
+            below = np.flatnonzero(y < level)
+            if below.size == 0:
+                return float(s[-1])
+            i = below[0]
+            return float(s[i - 1] + (y[i - 1] - level) / (y[i - 1] - y[i]) * (s[i] - s[i - 1]))
+
+        eff, err = g["eff"].to_numpy(), g["eff_err"].to_numpy()
+        # efficiency falls with the threshold, but is noisy: take the first crossing from the low-threshold side
+        rows.append({"radius_m": radius, "level": level, "s_level": cross(eff), "s_lo": cross(eff - err),
+                     "s_hi": cross(eff + err), "saturated": bool(np.all(eff >= level)), "n": int(g["n"].iloc[0])})
     return pd.DataFrame(rows)
 
 

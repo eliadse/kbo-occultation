@@ -201,7 +201,7 @@ SigmaMethod = Literal["sliding", "blocks"]
 
 def empirical_filter_sigma(amplitude: np.ndarray, window_samples: int,
                            block_samples: Optional[int] = None,
-                           method: SigmaMethod = "blocks") -> np.ndarray:
+                           method: SigmaMethod = "sliding") -> np.ndarray:
     """
     Rolling robust (1.4826 * median|x|) scatter of the matched-filter output
     itself, per lag. Because the output of a filter on red noise is strongly
@@ -270,7 +270,7 @@ def sliding_matched_filter_snr(time: np.ndarray, signal: np.ndarray,
                                 normalization: Normalization = "empirical",
                                 amp_sigma: Optional[np.ndarray] = None,
                                 sigma_window_s: Optional[float] = None,
-                                sigma_method: SigmaMethod = "blocks",
+                                sigma_method: SigmaMethod = "sliding",
                                 baseline_method: BaselineMethod = "median") -> MatchedFilterResult:
     """
     Slide (template_time, template_intensity) a noiseless simulated diffraction pattern 
@@ -318,10 +318,11 @@ def sliding_matched_filter_snr(time: np.ndarray, signal: np.ndarray,
         by tens of percent along the run, which fattens the SNR tails; use a
         longer window (a few minutes, or the whole run) when the noise is
         stationary enough.
-    sigma_method : {"blocks", "sliding"}
+    sigma_method : {"sliding", "blocks"}
         ``empirical_filter_sigma`` method for ``normalization="empirical"``.
-        "sliding" (a centred rolling median, no block edges) is the less
-        noisy and unbiased one; "blocks" is the original.
+        "sliding" (the default since 2026-12-15: a centred rolling median, no
+        block edges) is the less noisy and unbiased one; "blocks" is the
+        original.
     baseline_method : {"median", "clipped_triangle"}
         ``compute_baseline_and_sigma`` method, when the baseline is computed
         here (i.e. not passed in).
@@ -549,3 +550,66 @@ def find_candidates(result: MatchedFilterResult, snr_threshold: float = 5.0,
 
     candidates.sort(key=lambda c: c.snr, reverse=True)
     return candidates
+
+
+# ───────────────────────────── duration test ─────────────────────────────────
+
+DURATION_STRETCH = 4.0       # the duration test compares each template with itself stretched x4 in time
+# A candidate with SNR(stretched) / SNR above this is a slow dip, not an occultation. Set 2026-12-15 on 4 runs (6 run-
+# channels, whitened, 100 injections per radius, chi2 <= 2): injected events have ratios of median 0.55 / 0.48 / 0.42 /
+# 0.35 at 50 / 100 / 300 / 1000 m and lose 3.6 % / 0 / 0 / 0 at 1.5 (5.8 / 3.1 / 0.5 / 0 % at 1.0, all at 50 m below SNR
+# 4.2), while the slow dips that set the 1 / h thresholds of the full-run study sit at 1.6-2.2.
+MAX_DURATION_RATIO = 1.5
+
+
+def template_core_width_s(template_time: np.ndarray, template_intensity: np.ndarray) -> float:
+    """Full width of the template where |I - 1| is at least half its maximum (the dip, without the fringes)."""
+    t = np.asarray(template_time, dtype=float)
+    d = np.abs(np.asarray(template_intensity, dtype=float) - 1.0)
+    if not len(t) or d.max() <= 0:
+        return 0.0
+    sel = np.flatnonzero(d >= 0.5 * d.max())
+    return float(t[sel[-1]] - t[sel[0]])
+
+
+def duration_ratios(time: np.ndarray, signal: np.ndarray, template_time: np.ndarray,
+                    template_intensity: np.ndarray, candidate_times: np.ndarray, candidate_snrs: np.ndarray,
+                    stretch: float = DURATION_STRETCH, *, baseline: Optional[np.ndarray] = None,
+                    sigma: Optional[np.ndarray] = None, sigma_window_s: Optional[float] = None,
+                    sigma_method: SigmaMethod = "sliding", baseline_method: BaselineMethod = "median",
+                    template_duration_s: Optional[float] = None) -> np.ndarray:
+    """
+    Duration test: SNR of the template stretched ``stretch`` times in time over each candidate's own SNR.
+
+    An occultation lasts as long as its template, so its own template fits it better than a longer one and the ratio
+    is below 1 (about sqrt(2 s / (1 + s^2)) for a Gaussian dip, 0.69 at s = 4, plus noise; ~0.35-0.55 for whitened
+    templates on real noise). A slow dip (a cloud, a
+    tracking wobble) that the template fits only through its edge gets a larger SNR from the stretched template: the
+    ratio is above 1. The stretched SNR is the largest within +-(stretch x the template's core width) / 2 of the
+    candidate, measured the same way as the search's (empirical normalisation, the same ``sigma_window_s``, default
+    20 times the *unstretched* template's span as in ``sliding_matched_filter_snr``, and the same baseline;
+    ``template_duration_s`` only sets the baseline window when ``baseline`` is not given).
+
+    ``template_time`` / ``template_intensity``: the template exactly as the search used it (after any reshaping by the
+    correction). ``baseline`` and ``sigma``: the search's ``compute_baseline_and_sigma`` output (both, or neither).
+    NaN where the stretched filter has no lag near the candidate (the ends of the series): such a candidate passes.
+    """
+    candidate_times = np.atleast_1d(np.asarray(candidate_times, dtype=float))
+    candidate_snrs = np.atleast_1d(np.asarray(candidate_snrs, dtype=float))
+    out = np.full(len(candidate_times), np.nan)
+    if not len(candidate_times):
+        return out
+    tt = np.asarray(template_time, dtype=float)
+    dur = template_duration_s if template_duration_s is not None else float(tt.max() - tt.min())
+    if baseline is None or sigma is None:
+        baseline, sigma = compute_baseline_and_sigma(time, signal, dur, method=baseline_method)
+    window_s = sigma_window_s or 20.0 * float(tt.max() - tt.min())   # the search's own default for this template
+    mf = sliding_matched_filter_snr(time, signal, tt * stretch, template_intensity, baseline=baseline, sigma=sigma,
+                                    normalization="empirical", sigma_window_s=window_s, sigma_method=sigma_method)
+    half = max(0.5 * stretch * template_core_width_s(tt, template_intensity), mf.dt_s)
+    lo = np.searchsorted(mf.time, candidate_times - half, side="left")
+    hi = np.searchsorted(mf.time, candidate_times + half, side="right")
+    for i, (a, b) in enumerate(zip(lo, hi)):
+        if b > a and candidate_snrs[i] > 0:
+            out[i] = float(np.max(mf.snr[a:b])) / candidate_snrs[i]
+    return out

@@ -6,7 +6,8 @@ from typing import Tuple
 import numpy as np
 
 # ── Noise-removal constants (single source of truth) ──────────────────────
-# Butterworth high-pass cutoff used by the "highpass" correction everywhere.
+# Butterworth high-pass cutoff of the "highpass" correction. No longer a default anywhere (2026-12-15): the searches
+# default to PSD whitening ("whitened" in search.search_observation, "veto_fast+whitened" in mimic.CORRECTIONS).
 HIGHPASS_CUTOFF_HZ = 3.0
 # Slow DC report cadence is 1 s (Nyquist 0.5 Hz). The FFT swap must cross
 # over well below it: centre <= 0.8 x DC Nyquist and the whole raised-cosine
@@ -132,6 +133,21 @@ ORM_ARRAY = ArrayConfig(
         TelescopeConfig("MAGIC-1", channel="C", dc_key="m1", east_m=48.1869, north_m=70.6576, up_m=-1.1920),
         TelescopeConfig("MAGIC-2", channel="A", dc_key="m2", east_m=0.0, north_m=0.0, up_m=0.0),
         TelescopeConfig("LST-1", channel="B", dc_key="lst1", east_m=-92.3461, north_m=23.3121, up_m=2.4279),
+    ),
+    latitude_deg=28.7619,
+    longitude_deg=-17.8900,
+    height_m=2200.0,
+)
+
+# The four LSTs (channels L1..L4), for the synthetic 4-LST studies (no data exist). ENU positions (m) in the frame of
+# MAGIC-2, from magic_spysii/data/telescope_layouts/MAGIC-4LST.yml (same frame as ORM_ARRAY; that file's LST-1 differs
+# from ORM_ARRAY's by ~2 m, ORM_ARRAY is left as it is). dc_key is unused: no DC series exist for LST-2..4.
+LST_ARRAY = ArrayConfig(
+    telescopes=(
+        TelescopeConfig("LST-1", channel="L1", dc_key="lst1", east_m=-92.34216, north_m=25.2424, up_m=0.0),
+        TelescopeConfig("LST-2", channel="L2", dc_key="lst2", east_m=-79.7838, north_m=127.1841, up_m=0.0),
+        TelescopeConfig("LST-3", channel="L3", dc_key="lst3", east_m=-209.3672, north_m=61.3956, up_m=0.0),
+        TelescopeConfig("LST-4", channel="L4", dc_key="lst4", east_m=-193.6738, north_m=171.3456, up_m=0.0),
     ),
     latitude_deg=28.7619,
     longitude_deg=-17.8900,

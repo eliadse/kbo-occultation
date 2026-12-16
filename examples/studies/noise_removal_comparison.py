@@ -2,6 +2,11 @@
 """
 Which noise-removal method keeps the most detection power?
 
+Superseded for the method ranking by notebooks/noise_removal_full_run.ipynb (full runs,
+excursion cleaning, block whitening, chi2 veto, matched templates). This script still runs: its
+real_candidates.csv is the input of min_size_calibration.py, min_detectable_size.py, catalogue_min_size.py and
+synthetic_min_size.py; its efficiency*.csv / thresholds.csv are kept for reference only.
+
 Efficiency eps(R, mag) at a fixed real-data false-alarm rate (see
 kbo_occultation.analysis.noise_removal): Butterworth cutoff scan, PSD-whitened
 matched filter, DC detrend window scan, fixed DC FFT swap, DC despike as a veto.

@@ -29,8 +29,8 @@ from ..simulation.detectability import spatial_to_time
 from ..observations.filtering import highpass_lightcurve
 from .injection_batch import build_search_template
 from ..simulation.kinematics import ShadowKinematics, shadow_velocity_opposition, EARTH_SEMIMAJOR_AXIS_AU
-from .matched_filter import (Candidate, compute_baseline_and_sigma,
-                             find_candidates, sliding_matched_filter_snr)
+from .matched_filter import (DURATION_STRETCH, MAX_DURATION_RATIO, Candidate, compute_baseline_and_sigma,
+                             duration_ratios, find_candidates, sliding_matched_filter_snr)
 from ..observations.photometry import LightCurve
 from ..simulation.engine import compute_lightcurve
 
@@ -70,6 +70,9 @@ def _dedupe_candidates(candidates: List[Candidate], min_separation_s: float) -> 
     return kept
 
 
+LEGACY_CORRECTIONS = ("raw", "highpass", "dc_detrend", "dc_despike")
+
+
 def _build_correction(correction: str, dc_reports: Optional[Dict[str, str]],
                       dc_key: str, highpass_cutoff_hz: float) -> Callable[[LightCurve], LightCurve]:
     """Resolve a named correction to a LightCurve -> LightCurve callable."""
@@ -92,7 +95,7 @@ def _build_correction(correction: str, dc_reports: Optional[Dict[str, str]],
 
     raise ValueError(
         f"Unknown correction {correction!r}; use 'raw', 'highpass', 'dc_detrend', "
-        f"'dc_despike', or pass a callable/dict."
+        f"'dc_despike', a noise_removal.build_methods_full name, or pass a callable/dict."
     )
 
 
@@ -100,7 +103,7 @@ def search_observation(
     bin_file: str,
     dc_reports: Optional[Dict[str, str]] = None,
     array: ArrayConfig = ORM_ARRAY,
-    template_radii_m: Sequence[float] = (300.0, 500.0, 1000.0),
+    template_radii_m: Sequence[float] = (50.0, 100.0, 300.0, 500.0, 1000.0),
     distance_au: float = 43.0,
     star: Optional[StarConfig] = None,
     band: Optional[BandpassConfig] = None,
@@ -108,13 +111,15 @@ def search_observation(
     numerics: Optional[NumericalConfig] = None,
     response: Optional[Callable] = None,
     kinematics: Optional[Union[ShadowKinematics, float]] = None,
-    correction: Union[str, Callable, Dict[str, Callable]] = "raw",
+    correction: Union[str, Callable, Dict[str, Callable]] = "whitened",
     highpass_cutoff_hz: float = HIGHPASS_CUTOFF_HZ,
     snr_threshold: float = 5.0,
     max_chi2_reduced: float = 2.0,
     min_ntel: int = 2,
     max_pairwise_dt_s: Optional[float] = None,
     n_background_shifts: int = 200,
+    duration_stretch: Optional[float] = DURATION_STRETCH,
+    max_duration_ratio: Optional[float] = MAX_DURATION_RATIO,
 ) -> ObservationSearchResult:
     """
     Blind coincidence search over one observation.
@@ -146,9 +151,14 @@ def search_observation(
         velocity at `distance_au`, unknown direction (isotropic,
         conservative tolerance).
     correction : str, callable, or {channel: callable}
-        "raw", "highpass", "dc_detrend", "dc_despike", a single
-        LightCurve -> LightCurve callable applied to every channel, or
-        a per-channel dict of callables.
+        Default "whitened": each channel whitened with its own PSD, the
+        templates reshaped by the same filter (ranked best with
+        "veto_fast+whitened" in notebooks/noise_removal_full_run.ipynb).
+        Any ``noise_removal.build_methods_full`` name (a "veto_*" one also
+        drops the candidates inside its excursion intervals and their time
+        from the live time), "raw", "highpass", "dc_detrend", "dc_despike",
+        a single LightCurve -> LightCurve callable applied to every channel,
+        or a per-channel dict of callables.
     min_ntel : telescopes required in coincidence (default 2 of 3).
     max_pairwise_dt_s : float, optional
         Reject coincidences whose members span more than this (see
@@ -158,6 +168,11 @@ def search_observation(
         within one shadow-crossing window.
     n_background_shifts : time-shift realizations for the accidental
         rate (0 disables the background estimate).
+    duration_stretch, max_duration_ratio : the duration test
+        (``matched_filter.duration_ratios``): candidates whose template,
+        stretched ``duration_stretch`` times, gives an SNR above
+        ``max_duration_ratio`` times theirs are slow dips and are dropped,
+        as the chi2 veto drops wrong shapes. None for either disables it.
 
     Returns
     -------
@@ -187,15 +202,24 @@ def search_observation(
 
     # ─── Resolve corrections per channel ───
     correct_fns: Dict[str, Callable] = {}
+    methods: Dict[str, object] = {}        # noise_removal.Method of a named non-legacy correction
     for ch in channels:
         tel = array.by_channel(ch)
         if callable(correction):
             correct_fns[ch] = correction
         elif isinstance(correction, dict):
             correct_fns[ch] = correction[ch]
-        else:
+        elif correction in LEGACY_CORRECTIONS:
             correct_fns[ch] = _build_correction(correction, dc_reports, tel.dc_key,
                                                 highpass_cutoff_hz)
+        else:
+            from .noise_removal import build_methods_full      # noise_removal imports mimic, which imports this
+            built = build_methods_full(lcs[ch], (dc_reports or {}).get(tel.dc_key), tel.dc_key,
+                                       include=[correction])
+            if correction not in built:
+                raise ValueError(f"correction {correction!r} needs dc_reports[{tel.dc_key!r}]")
+            methods[ch] = built[correction]
+            correct_fns[ch] = methods[ch].correct
 
     # ─── Simulate search templates (shared across channels) ───
     templates = {}
@@ -223,7 +247,7 @@ def search_observation(
         all_candidates: List[Candidate] = []
         for radius_m in template_radii_m:
             x_m, intensity, template_time = templates[radius_m]
-            if correction == "highpass":
+            if correction == "highpass" or ch in methods:
                 # LTI correction reshapes the template's own fine
                 # structure; match against the corrected shape so the
                 # chi2 veto compares like with like.
@@ -238,15 +262,26 @@ def search_observation(
                 corrected.time, corrected.signal, search_time, search_intensity,
                 baseline=baseline, sigma=sigma,
             )
-            all_candidates.extend(find_candidates(
-                mf, snr_threshold=snr_threshold, max_chi2_reduced=max_chi2_reduced
-            ))
+            found = find_candidates(mf, snr_threshold=snr_threshold, max_chi2_reduced=max_chi2_reduced)
+            if found and duration_stretch is not None and max_duration_ratio is not None:
+                ratios = duration_ratios(corrected.time, corrected.signal, search_time, search_intensity,
+                                         [c.time_s for c in found], [c.snr for c in found], duration_stretch,
+                                         baseline=baseline, sigma=sigma)
+                found = [c for c, q in zip(found, ratios) if not q > max_duration_ratio]
+            all_candidates.extend(found)
 
+        live_s = float(corrected.time[-1] - corrected.time[0])
+        if ch in methods and methods[ch].veto_intervals is not None and len(methods[ch].veto_intervals):
+            from .excursions import interval_fraction
+            from .noise_removal import _vetoed
+            vet = _vetoed(np.array([c.time_s for c in all_candidates]), methods[ch])
+            all_candidates = [c for c, v in zip(all_candidates, vet) if not v]
+            live_s *= 1.0 - interval_fraction(corrected.time, methods[ch].veto_intervals)
         candidates = _dedupe_candidates(all_candidates, template_duration_s)
         per_telescope[ch] = TelescopeSearchResult(
             channel=ch, telescope=tel.name, candidates=candidates,
             sigma=float(np.median(sigma)),
-            live_time_s=float(corrected.time[-1] - corrected.time[0]),
+            live_time_s=live_s,
         )
 
     live_time_s = max(res.live_time_s for res in per_telescope.values())
@@ -285,6 +320,8 @@ def search_observation(
             "v_rel_mps": v_rel,
             "snr_threshold": snr_threshold,
             "max_chi2_reduced": max_chi2_reduced,
+            "duration_stretch": duration_stretch,
+            "max_duration_ratio": max_duration_ratio,
             "min_ntel": min_ntel,
         },
     )

@@ -75,9 +75,9 @@ def notebook(name):
                       "--ExecutePreprocessor.timeout=-1", f"{name}.ipynb"]
 
 
-def nb_stage(stage, name, out_dir, *, trials=False, snapshot_cwd=False):
+def nb_stage(stage, name, out_dir, *, trials=False, snapshot_cwd=False, note=None):
     snap = [(NB, False)] if snapshot_cwd else [(NB_OUT / out_dir, True)]
-    return Stage(stage, f"notebooks/{name}.ipynb, executed in place", snap,
+    return Stage(stage, f"notebooks/{name}.ipynb, executed in place" + (f" ({note})" if note else ""), snap,
                  [NB_OUT / out_dir / "trials"] if trials else [], notebook(name), cwd=NB)
 
 
@@ -146,7 +146,8 @@ def patch_calibration(args, say):
 STAGES = [
     Stage("profiles", "measure the noise profiles of the 3 nights again (slow: loads the light curves), replacing "
           "outputs/min_size/profiles_{2025-12-16, 2026-03-08_2026-08-19, all three}.npz", action=measure_profiles),
-    Stage("candidates", "noise_removal_comparison.py: real_candidates.csv, thresholds.csv, efficiency",
+    Stage("candidates", "noise_removal_comparison.py: real_candidates.csv (input of the min-size scripts); its "
+          "thresholds.csv / efficiency*.csv are superseded for the method ranking by the nb_noise_removal_full stage",
           [(OUT / "noise_removal", False)], command=lambda a: [
               sys.executable, str(ROOT / "examples/studies/noise_removal_comparison.py"),
               *(["--methods", "raw", "whitened", "butter_1Hz"] if a.candidates_only else [])]),
@@ -164,6 +165,8 @@ STAGES = [
     Stage("mimic", "kbo-night mimic", [(OUT / "mimic" / "all", False)], command=cli("mimic")),
     nb_stage("nb_simple_lst", "simple_LST_synthetic_PSDs", "simple_LST_synthetic_PSDs"),
     nb_stage("nb_psd_flattening", "psd_flattening_comparison", None, snapshot_cwd=True),
+    nb_stage("nb_noise_removal_full", "noise_removal_full_run", None, snapshot_cwd=True,
+             note="full-run noise-removal ranking; ~66-73 min (N_JOBS=14 on a 20-core machine, ~870 CPU-min)"),
     nb_stage("nb_synthetic", "synthetic_upper_limits", "synthetic_upper_limits", trials=True),
     nb_stage("nb_synthetic_4lst", "synthetic_upper_limits_4LSTs", "synthetic_upper_limits_4LSTs", trials=True),
     nb_stage("nb_baseline", "baseline_study", "baseline_study"),

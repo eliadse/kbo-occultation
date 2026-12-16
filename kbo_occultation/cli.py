@@ -202,7 +202,9 @@ def build_parser():
     s = sub.add_parser("mimic", help="how often noise looks like an occultation (candidates, surrogates, FAR)")
     s.add_argument("nights", nargs="*")
     s.add_argument("--night", dest="night_opt", action="append", help="night date (same as the positional)")
-    s.add_argument("--corrections", nargs="+", default=["raw", "dc_detrend", "dc_despike"])
+    s.add_argument("--corrections", nargs="+", default=["veto_fast+whitened"],   # = mimic.CORRECTIONS
+                   help="veto_fast+whitened (default), any noise_removal.build_methods_full name, "
+                        "or the legacy raw / highpass / dc_detrend / dc_despike")
     s.add_argument("--snr-threshold", type=float, default=3.0)
     s.add_argument("--surrogates", type=int, default=20, help="Gaussian surrogates per run and correction")
     s.add_argument("--shifts", type=int, default=200, help="time-slide realizations per run")

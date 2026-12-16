@@ -50,12 +50,25 @@ def test_red_noise_empirical_snr_has_unit_sigma():
 
 
 def test_empirical_sigma_ignores_an_event():
+    """Blocks: the event is confined to one block value, which the median over the window rejects."""
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal(20000)
+    clean = empirical_filter_sigma(x, 2000, method="blocks")
+    x[10000:10100] += 30.0
+    dirty = empirical_filter_sigma(x, 2000, method="blocks")
+    assert np.allclose(clean, dirty, rtol=0.05)
+
+
+def test_sliding_sigma_barely_feels_an_event():
+    """Sliding (the default): the event raises the estimate only near itself, by ~1.3 x its share of the window."""
     rng = np.random.default_rng(3)
     x = rng.standard_normal(20000)
     clean = empirical_filter_sigma(x, 2000)
-    x[10000:10100] += 30.0
+    x[10000:10100] += 30.0                      # 5 % of the window
     dirty = empirical_filter_sigma(x, 2000)
-    assert np.allclose(clean, dirty, rtol=0.05)
+    assert np.all(dirty / clean < 1.1)
+    far = np.abs(np.arange(20000) - 10050) > 1200
+    assert np.allclose(clean[far], dirty[far], rtol=1e-9)
 
 
 def _filter_output(noise):

@@ -224,3 +224,321 @@ def test_array_injection_deep_event_is_always_detected_in_coincidence_and_shifte
                         {"far_per_hr": 1.0, "config": "3of3", "k": 3, "threshold": 6.0}])
     eff = _ms.measured_efficiency(t, c, thr, tolerance_s=0.4)
     assert (eff["eff"] == 1.0).all() and (eff["n"] == cfg.n_trials).all()
+
+
+# ───────────────────────────── full-run study ───────────────────────────────
+
+from kbo_occultation.analysis.excursions import fill_intervals, flag_excursions, intervals_mask, merge_intervals
+from kbo_occultation.analysis.noise_removal import (FullRunJob, LocalStarFraction, _tag_vetoes, apply_chi2_cut,
+                                                    build_methods_full, compose, efficiency_at_far,
+                                                    far_at_threshold, far_threshold, hit_snr,
+                                                    make_block_whitener, make_excursion_cleaner, rank_methods,
+                                                    run_full_run_job, threshold_at_efficiency)
+
+_FDT = 524.288e-6
+
+
+def _white_run(seconds=120.0, sigma=0.01, seed=0):
+    rng = np.random.default_rng(seed)
+    n = int(seconds / _FDT)
+    t = 1.7e9 + np.arange(n) * _FDT
+    return t, 1.0 + sigma * rng.standard_normal(n)
+
+
+def test_flag_excursions_flags_a_long_dip_and_a_step_but_not_an_event():
+    t, s = _white_run()
+    rel = t - t[0]
+    dip = (rel >= 30.0) & (rel < 32.0)
+    s_dip = np.where(dip, s * 0.7, s)
+    iv = flag_excursions(t, s_dip)
+    assert len(iv) == 1 and iv[0, 0] <= t[0] + 29.0 + 0.3 and iv[0, 1] >= t[0] + 33.0 - 0.3
+    s_step = np.where(rel >= 60.0, s * 1.05, s)
+    iv = flag_excursions(t, s_step)
+    assert len(iv) >= 1 and np.any((iv[:, 0] <= t[0] + 60.0) & (iv[:, 1] >= t[0] + 60.0))
+    event = 1.0 - 0.5 * np.exp(-(((rel - 80.0) / 0.05) ** 2))          # deep, ~0.1 s core
+    assert len(flag_excursions(t, s * event)) == 0
+    assert len(flag_excursions(t, s)) == 0
+
+
+def test_flag_excursions_follows_a_changing_noise_level():
+    t, s = _white_run(sigma=0.01)
+    rel = t - t[0]
+    rng = np.random.default_rng(5)
+    s = np.where(rel >= 60.0, 1.0 + 0.03 * rng.standard_normal(len(s)), s)   # noise x3 in the second half
+    assert len(flag_excursions(t, s)) == 0
+
+
+def test_fill_intervals_is_affine_on_a_fixed_mask_and_draws_a_line():
+    rng = np.random.default_rng(1)
+    t = np.arange(10_000) * 0.01
+    a, b = rng.standard_normal(len(t)), rng.standard_normal(len(t))
+    iv = np.array([[20.0, 25.0], [25.1, 26.0], [60.0, 61.0], [-5.0, 0.5]])   # two closer than edge_s; one cut by the edge
+    f = lambda x: fill_intervals(t, x, iv, edge_s=0.25)
+    assert np.allclose(f(a + b), f(a) + f(b) - f(np.zeros(len(t))))
+    x = np.where((t >= 20) & (t <= 26), 99.0, 1.0 + t / 100.0)
+    y = f(x)
+    inside = (t >= 20.0) & (t <= 26.0)
+    assert np.all(np.abs(y[inside] - (1.0 + t[inside] / 100.0)) < 0.01)    # the line between the edge means
+    assert np.allclose(y[t <= 0.5], np.mean(x[(t > 0.5) & (t <= 0.75)]))  # one side only: that side's mean
+    with pytest.raises(AssertionError):     # a median fill would not be affine
+        med = lambda x: np.where(intervals_mask(t, iv), np.median(x), x)
+        assert np.allclose(med(a + b), med(a) + med(b) - med(np.zeros(len(t))))
+
+
+def test_cleaner_on_a_segment_matches_the_full_run_away_from_the_segment_edges():
+    t, s = _white_run(seconds=200.0)
+    rel = t - t[0]
+    s = np.where((rel >= 95.0) & (rel < 97.0), s * 0.7, s)
+    full = LightCurve(t, s)
+    clean = make_excursion_cleaner(full, "fast")
+    assert len(clean.intervals) == 1
+    c_full = clean(full).signal
+    a, b = np.searchsorted(rel, 60.0), np.searchsorted(rel, 140.0)
+    c_seg = clean(LightCurve(t[a:b], s[a:b])).signal
+    centre = slice(int(0.25 * (b - a)), int(0.75 * (b - a)))
+    assert np.allclose(c_seg[centre], c_full[a:b][centre])
+
+
+def test_block_whitener_matches_global_on_stationary_noise_and_follows_a_changing_one():
+    from kbo_occultation.analysis.spectra import lightcurve_psd
+    t, s = _white_run(seconds=240.0, sigma=0.01, seed=2)
+    rng = np.random.default_rng(3)
+    red = np.cumsum(rng.standard_normal(len(t)))
+    red = (red - uniform_filter1d_(red, 4001)) * 2e-3
+    stat = LightCurve(t, s + red)
+    def low_over_high(y, sel):
+        f, p = lightcurve_psd(LightCurve(t[sel], y[sel]), 2 ** 14)
+        return np.median(p[(f > 0.3) & (f < 3)]) / np.median(p[f > 100])
+
+    white = LightCurve(t, s)          # white noise: both are close to the identity (gain capped at 1, cut by the PSD scatter)
+    yw = make_block_whitener(white, 60.0)(white).signal
+    assert np.std(yw - s) < 0.12 * np.std(s) and np.std(yw) > 0.9 * np.std(s)
+    g, bw = make_whitener(stat), make_block_whitener(stat, 60.0)
+    yg, yb = g(stat).signal, bw(stat).signal
+    assert np.std(yb - yg) < 0.15 * np.std(yg - yg.mean())          # 60 s PSDs scatter around the global one
+    every = np.ones(len(t), bool)
+    assert low_over_high(yb, every) == pytest.approx(low_over_high(yg, every), rel=0.2)
+    # red noise only in the second half: the block whitener flattens both halves
+    rel = t - t[0]
+    piece = LightCurve(t, s + np.where(rel >= 120.0, 4.0 * red, 0.0))
+    yg, yb = make_whitener(piece)(piece).signal, make_block_whitener(piece, 60.0)(piece).signal
+
+    first, second = rel < 110.0, rel > 130.0
+    flat_b = [low_over_high(yb, first), low_over_high(yb, second)]
+    flat_g = [low_over_high(yg, first), low_over_high(yg, second)]
+    assert max(abs(np.log(x)) for x in flat_b) < max(abs(np.log(x)) for x in flat_g)
+
+
+def uniform_filter1d_(x, n):
+    from scipy.ndimage import uniform_filter1d
+    return uniform_filter1d(x, n, mode="reflect")
+
+
+def test_compose_applies_in_order():
+    t = np.arange(10.0)
+    add = lambda lc: LightCurve(lc.time, lc.signal + 1.0)
+    dbl = lambda lc: LightCurve(lc.time, lc.signal * 2.0)
+    assert np.allclose(compose(add, dbl)(LightCurve(t, np.zeros(10))).signal, 2.0)
+    assert np.allclose(compose(dbl, add)(LightCurve(t, np.zeros(10))).signal, 1.0)
+
+
+def test_build_methods_full_without_dc_and_the_clean_methods_reshape_with_the_base():
+    t, s = _white_run(seconds=150.0)
+    rel = t - t[0]
+    s = np.where((rel >= 70.0) & (rel < 73.0), s * 0.7, s)
+    ms_ = build_methods_full(LightCurve(t, s), None, "m2")
+    assert "clean_dc+whitened" not in ms_ and "dc_despike_veto" not in ms_ and "swapnyq_detrend_5s" not in ms_
+    assert len(ms_) == 12
+    m = ms_["clean_fast+whitened"]
+    assert m.template_correct is not None and len(m.clean_intervals) == 1
+    v = ms_["veto_fast+whitened"]
+    assert np.array_equal(v.veto_intervals, m.clean_intervals) and v.template_correct is None
+    seg = LightCurve(t, s)
+    assert np.allclose(v.correct(seg).signal, m.template_correct(seg).signal)    # the same whitener
+    assert np.all(_vetoed(np.array([t[0] + 71.0]), v)) and not np.any(_vetoed(np.array([t[0] + 20.0]), v))
+
+
+def test_local_star_fraction_follows_the_level_and_falls_back():
+    t = 1.7e9 + np.arange(200_000) * _FDT
+    level = np.where(t - t[0] < 50.0, 2.0, 4.0)
+    lc = LightCurve(t, level)
+    sf = LocalStarFraction({"A": lc, "C": lc}, {"A": 1.0, "C": np.nan}, {"A": 0.5, "C": 0.7})
+    assert sf.value("A", t[0] + 10.0) == (pytest.approx(0.5), False)
+    assert sf.value("A", t[0] + 90.0) == (pytest.approx(0.75), False)
+    assert sf.value("C", t[0] + 10.0) == (0.7, True)
+    sf_hi = LocalStarFraction({"A": lc}, {"A": 3.0}, {"A": 0.6})
+    assert sf_hi.value("A", t[0] + 10.0) == (0.6, True)          # NSB above the level: model value
+
+
+def test_search_lightcurve_chi2_option_default_unchanged():
+    from kbo_occultation.analysis.mimic import search_lightcurve
+    lcs, methods, patterns, templates_m, tt, ti, v, cfg = _array_setup(n=80_000)
+    binned = bin_lightcurve(lcs["A"], 10)
+    rows = search_lightcurve(binned, templates_m["A"], 3.0, 0.8, None)[0]
+    same = search_lightcurve(binned, templates_m["A"], 3.0, 0.8, None, max_chi2_reduced=None)[0]
+    assert rows == same
+    cut = search_lightcurve(binned, templates_m["A"], 3.0, 0.8, None, max_chi2_reduced=1.0)[0]
+    assert all(r["chi2_reduced"] <= 1.0 for r in cut)
+
+
+def _toy_tables():
+    trials = pd.DataFrame({"night": "n", "observation": "o", "channel": "A", "telescope": "MAGIC-2",
+                           "method": "m", "radius_m": 100.0, "trial": range(4), "vetoed": [False, False, False, True],
+                           "in_good": [True, False, True, True]})
+    cands = pd.DataFrame({"night": "n", "observation": "o", "channel": "A", "method": "m", "radius_m": 100.0,
+                          "trial": [0, 0, 1, 2, 3], "dt_s": [0.01, 0.3, -0.04, 0.02, 0.0],
+                          "snr": [8.0, 20.0, 6.0, 9.0, 30.0], "chi2_reduced": [1.0, 1.0, 1.5, 3.0, 1.0]})
+    return trials, cands
+
+
+def test_hit_snr_window_chi2_and_veto():
+    trials, cands = _toy_tables()
+    h = hit_snr(trials, cands, 0.05, 2.0)
+    assert list(h) == [8.0, 6.0, -np.inf, -np.inf]          # 20 is outside +-0.05 s, 9 fails chi2, trial 3 vetoed
+    assert list(hit_snr(trials, cands, 0.05, None)) == [8.0, 6.0, 9.0, -np.inf]
+    assert list(hit_snr(trials, cands, 0.5, None))[0] == 20.0
+
+
+def test_threshold_at_efficiency_and_not_reached():
+    assert threshold_at_efficiency([10, 8, 6, -np.inf]) == 8.0
+    assert threshold_at_efficiency([10, 8, 6, 4, -np.inf]) == 6.0      # 3 of 5 at >= 6
+    assert np.isnan(threshold_at_efficiency([10, -np.inf, -np.inf, -np.inf]))
+    assert np.isnan(threshold_at_efficiency([]))
+
+
+def test_far_helpers_and_chi2_cut():
+    real = pd.DataFrame({"snr": [3.5, 5.0, 7.0, 9.0], "chi2_reduced": [1.0, 3.0, 1.0, np.nan],
+                         "vetoed": [False, False, False, False]})
+    assert len(apply_chi2_cut(real, 2.0)) == 2 and len(apply_chi2_cut(real, None)) == 4
+    assert far_at_threshold(real, 2.0, 4.0, 2.0) == (0.5, 1)
+    assert far_at_threshold(real, 2.0, 4.0, None) == (1.5, 3)
+    assert np.isnan(far_at_threshold(real, 2.0, np.nan)[0])
+    assert far_threshold(real, 1.0, 1.0, None) == pytest.approx(np.nextafter(7.0, np.inf))
+    thr, eff = efficiency_at_far(real, 1.0, [8.0, 6.0, -np.inf], 1.0, 2.0)
+    assert thr == pytest.approx(3.5) and eff == pytest.approx(2 / 3)   # passing: 3.5, 7.0 -> one allowed per hour
+
+
+def test_rank_methods_tie_break_and_not_reached_last():
+    s = pd.DataFrame({"method": ["a", "b", "c", "d"], "evaluation": "full", "telescope": "pooled", "radius_m": 100.0,
+                      "far50": [0.0, 0.0, 0.59, np.nan], "thr50": [6.0, 8.0, 5.0, np.nan],
+                      "max_real": [5.0, 5.0, 6.0, 4.0], "hit_frac": [0.9, 0.8, 0.9, 0.3]})
+    r = rank_methods(s, by="far50")
+    assert list(r.method) == ["b", "a", "c", "d"]
+    assert np.isnan(r.loc[4, "margin"])
+
+
+def test_rank_methods_by_efficiency_at_far():
+    s = pd.DataFrame({"method": ["a", "b", "c", "d"], "evaluation": "full", "telescope": "pooled", "radius_m": 100.0,
+                      "far50": 0.0, "thr50": [6.0, 8.0, 5.0, np.nan], "max_real": 5.0, "hit_frac": [0.9, 0.8, 0.9, 0.3],
+                      "eff_far0": [0.5, 0.6, 0.1, 0.0], "eff_far1": [0.7, 0.7, 0.4, np.nan],
+                      "eff_far10": [0.9, 0.8, 0.5, 0.0]})
+    r = rank_methods(s)                       # headline: eff_far1, ties by eff_far0 then eff_far10
+    assert list(r.method) == ["b", "a", "c", "d"]
+    with pytest.raises(ValueError):
+        rank_methods(s, by="eff_far3")
+
+
+def test_tag_vetoes_in_good_and_cleaned():
+    m = Method("v", lambda lc: lc, veto_intervals=np.array([[10.0, 12.0]]))
+    rows = [{"time_s": 11.0}, {"time_s": 20.0}, {"time_s": 31.0}]
+    _tag_vetoes(rows, "time_s", m, (15.0, 40.0), np.array([[30.0, 32.0]]))
+    assert [r["vetoed"] for r in rows] == [True, False, False]
+    assert [r["in_good"] for r in rows] == [False, True, True]
+    assert [r["in_cleaned"] for r in rows] == [False, False, True]
+    assert np.allclose([r["clean_edge_s"] for r in rows], [19.0, 10.0, 1.0])
+    rows = [{"time_s": 11.0}]
+    _tag_vetoes(rows, "time_s", m, (15.0, 40.0), None)
+    assert np.isnan(rows[0]["clean_edge_s"])
+
+
+def test_full_run_job_searches_each_radius_with_its_own_template(tmp_path):
+    import json
+    t, s = _white_run(seconds=150.0, seed=7)
+    path = tmp_path / "run.npz"
+    np.savez(path, meta=json.dumps({"source": "toy"}), t0=t[0], dt=_FDT, n=len(t), var_A_clean=s, var_A_raw=s)
+    tt = np.arange(-0.4, 0.4, 1e-3)
+    bank = {50.0: (tt, 1.0 - 0.05 * np.exp(-(tt / 0.03) ** 2)), 300.0: (tt, 1.0 - 0.3 * np.exp(-(tt / 0.08) ** 2))}
+    cfg = ComparisonConfig(mimic=MimicConfig(bin_samples=10), n_trials=4, segment_s=20.0, seed=0)
+    job = FullRunJob("n", "o", "A", "MAGIC-2", "whitened", str(path), None, "m2", (t[0] + 40.0, t[0] + 90.0), bank,
+                     25000.0, 0.8, 0.0, 0.9, 1)
+    out = run_full_run_job(job, cfg)
+    real, trials, cands = (pd.DataFrame(out[k]) for k in ("real", "trials", "cands"))
+    assert set(real.radius_m) <= {50.0, 300.0} and set(trials.radius_m) == {50.0, 300.0}
+    assert set(cands.template_radius_m) <= {50.0, 300.0}
+    assert (cands.template_radius_m == cands.radius_m).all()            # matched: the injected template only
+    assert len(trials) == 2 * cfg.n_trials and not trials.sf_fallback.any()
+    assert trials.star_fraction.between(0.99, 1.0).all()                # NSB 0: the whole level is star
+    deep = trials[trials.radius_m == 300.0]
+    assert (hit_snr(deep.assign(vetoed=False), cands, 0.05, None) > 10).all()
+    live = out["live"][0]
+    assert live["hours"] == pytest.approx(150.0 / 3600.0, rel=1e-3)
+    assert live["hours_good"] == pytest.approx(50.0 / 3600.0, rel=1e-2)
+    # same seed, other method: the same injection times
+    job2 = FullRunJob(**{**job.__dict__, "method": "raw"})
+    assert [r["t0_s"] for r in run_full_run_job(job2, cfg)["trials"]] == list(trials.t0_s)
+
+
+# ───────────────────────── duration test and the 2026-12-15 defaults ─────────────────────────
+
+def test_duration_ratio_passes_an_event_and_flags_a_slow_dip():
+    """Gaussian dips on white noise: the template's own event gives ~0.69 (s = 4), a dip 6x longer gives > 1."""
+    from kbo_occultation.analysis.matched_filter import duration_ratios, template_core_width_s
+    from kbo_occultation.analysis.mimic import search_lightcurve
+    lcs, methods, patterns, templates_m, tt, ti, v, cfg = _array_setup(depth=0.03, n=120_000)
+    lc = lcs["A"]
+    t_ev, t_slow = float(lc.time[0] + 20.0), float(lc.time[0] + 40.0)
+    sig = lc.signal * (1.0 - 0.03 * np.exp(-0.5 * ((lc.time - t_ev) / (0.05 / np.sqrt(2))) ** 2))
+    sig = sig * (1.0 - 0.015 * np.exp(-0.5 * ((lc.time - t_slow) / 0.3) ** 2))
+    binned = bin_lightcurve(LightCurve(lc.time, sig), 10)
+    rows = search_lightcurve(binned, templates_m["A"], 5.0, 0.8, None, duration_stretch=4.0)[0]
+    ev = max((r for r in rows if abs(r["time_s"] - t_ev) < 0.05), key=lambda r: r["snr"])
+    slow = max((r for r in rows if abs(r["time_s"] - t_slow) < 0.5), key=lambda r: r["snr"])
+    assert 0.5 < ev["duration_ratio"] < 0.9
+    assert slow["duration_ratio"] > 1.2
+    cut = search_lightcurve(binned, templates_m["A"], 5.0, 0.8, None, duration_stretch=4.0, max_duration_ratio=1.0)[0]
+    assert any(abs(r["time_s"] - t_ev) < 0.05 for r in cut)
+    assert not any(abs(r["time_s"] - t_slow) < 0.5 for r in cut)
+    # without the option nothing changes and no column is added; the cut alone is an error
+    plain = search_lightcurve(binned, templates_m["A"], 5.0, 0.8, None)[0]
+    assert all("duration_ratio" not in r for r in plain)
+    with pytest.raises(ValueError):
+        search_lightcurve(binned, templates_m["A"], 5.0, 0.8, None, max_duration_ratio=1.0)
+    # core width of a Gaussian of 1/e half-width 0.05 s: FWHM = 2 * 0.05 * sqrt(ln 2)
+    assert template_core_width_s(tt, ti) == pytest.approx(2 * 0.05 * np.sqrt(np.log(2)), abs=2e-4)
+    # no stretched lag near a candidate at the very end: NaN (passes)
+    assert np.isnan(duration_ratios(binned.time, binned.signal, tt, ti, [binned.time[-1]], [6.0])[0])
+
+
+def test_duration_cut_in_the_summary_helpers():
+    from kbo_occultation.analysis.noise_removal import apply_duration_cut, apply_shape_cuts
+    real = pd.DataFrame({"snr": [5.0, 7.0, 9.0], "chi2_reduced": [1.0, 1.0, 1.0],
+                         "duration_ratio": [0.7, 1.7, np.nan], "vetoed": False})
+    assert list(apply_duration_cut(real).snr) == [5.0, 9.0]              # NaN passes
+    assert len(apply_duration_cut(real, None)) == 3
+    assert len(apply_duration_cut(real.drop(columns="duration_ratio"))) == 3   # tables from before the test
+    assert far_threshold(real, 1.0, 1.0, 2.0) == pytest.approx(np.nextafter(5.0, np.inf))
+    assert far_threshold(real, 1.0, 1.0, 2.0, max_duration_ratio=None) == pytest.approx(np.nextafter(7.0, np.inf))
+    assert len(apply_shape_cuts(real, 0.5)) == 0
+    trials, cands = _toy_tables()
+    cands = cands.assign(duration_ratio=[1.6, 0.5, 0.5, 0.5, 0.5])
+    assert list(hit_snr(trials, cands, 0.05, 2.0)) == [-np.inf, 6.0, -np.inf, -np.inf]
+    assert list(hit_snr(trials, cands, 0.05, 2.0, max_duration_ratio=None)) == [8.0, 6.0, -np.inf, -np.inf]
+
+
+def test_search_defaults_of_2026_12_15():
+    import inspect
+    from kbo_occultation.analysis.matched_filter import (empirical_filter_sigma, sliding_matched_filter_snr,
+                                                         DURATION_STRETCH, MAX_DURATION_RATIO)
+    from kbo_occultation.analysis.mimic import CORRECTIONS, search_lightcurve
+    from kbo_occultation.analysis.search import search_observation
+    cfg = MimicConfig()
+    assert cfg.corrections == ("veto_fast+whitened",) and cfg.sigma_method == "sliding"
+    assert cfg.baseline_method == "median" and cfg.duration_stretch == DURATION_STRETCH == 4.0
+    assert MAX_DURATION_RATIO == 1.5 and CORRECTIONS == ("veto_fast+whitened",)
+    for fn, arg in ((empirical_filter_sigma, "method"), (sliding_matched_filter_snr, "sigma_method"),
+                    (search_lightcurve, "sigma_method")):
+        assert inspect.signature(fn).parameters[arg].default == "sliding"
+    p = inspect.signature(search_observation).parameters
+    assert p["correction"].default == "whitened"
+    assert {50.0, 100.0} <= set(p["template_radii_m"].default)
+    assert p["max_duration_ratio"].default == 1.5 and p["max_chi2_reduced"].default == 2.0

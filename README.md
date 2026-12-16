@@ -405,14 +405,13 @@ dc = log.nights["2025-12-16"].dc_report
 result = search_observation(
     obs.path,                               # .npz cache (a raw .bin also works)
     dc_reports={"m1": dc, "m2": dc, "lst1": dc},   # only for the DC-based corrections
-    template_radii_m=(100.0, 300.0, 500.0),
+    template_radii_m=(50.0, 100.0, 300.0, 500.0, 1000.0),   # the default
     distance_au=43.0,
     star=StarConfig(temperature_K=30000, angular_radius_mas=0.03),
     band=BandpassConfig(300.0, 650.0, 25),
     grid=GridConfig(x_max_m=4000, n_x=800),
     numerics=NumericalConfig(n_r_grid=3000),
-    correction="highpass",                  # raw | highpass | dc_detrend | dc_despike
-    highpass_cutoff_hz=3.0,
+    correction="whitened",                  # the default; veto_fast+whitened | raw | highpass | dc_detrend | ...
     min_ntel=2,                             # telescopes required in coincidence
     n_background_shifts=100,                # time shifts for the accidental rate
 )
@@ -422,10 +421,11 @@ for ev in result.coincidences:
 
 The pipeline stages are:
 1. Load all three channels (variance flux proxy) at a fixed cadence.
-2. Apply the noise correction per telescope.
-3. Simulate a template dip for each KBO radius.
-4. Slide each template over the light curve (matched filter) to get SNR(t).
-5. Apply a χ² shape veto.
+2. Apply the noise correction per telescope: by default each telescope's own PSD whitening, with the templates
+   reshaped by the same filter (a `veto_*` correction also drops the candidates inside its excursions).
+3. Simulate a template dip for each KBO radius (50, 100, 300, 500 and 1000 m by default).
+4. Slide each template over the light curve (matched filter) to get SNR(t); the empirical σ is the sliding one.
+5. Apply a χ² shape veto and the duration test (below).
 6. Keep events seen by at least `min_ntel` telescopes within the light-travel +
    cabling tolerance.
 7. Estimate the accidental-coincidence rate from many time shifts.
@@ -448,6 +448,18 @@ See [examples/real_data/search_observation.py](examples/real_data/search_observa
   noise has σ = 3.6 (exact median) to 5.3 (`decimate="auto"`, whose σ reads 30 % lower).
 - `"global"`: one robust σ for the whole series.
 
+Since 2026-12-15 the scatter is a centred sliding median (`sigma_method="sliding"`, the default of
+`empirical_filter_sigma`, `sliding_matched_filter_snr`, `search_lightcurve` and `MimicConfig`; `"blocks"` is the old one).
+The baseline is still the rolling median (`baseline_method="median"`; the clipped triangle is pending-fixes item 17).
+
+**Duration test** (`matched_filter.duration_ratios`): every candidate's template is searched again stretched ×4 in time
+(`DURATION_STRETCH`), and the ratio of the stretched SNR (best lag within ± 4 core widths / 2) to the candidate's SNR is
+stored as `duration_ratio`. An occultation fits its own template better (injected whitened events: median 0.35–0.55);
+a slow dip that the template only fits through its edge does not (the slow dips that set the 1 / h thresholds of the
+full-run study: 1.6–2.2). Candidates above `MAX_DURATION_RATIO = 1.5` are dropped: inside `search_observation`, and in the
+`noise_removal` summaries next to the χ² cut (`apply_shape_cuts`); `kbo-night mimic` stores the ratio without cutting,
+as it does the χ². On 4 runs the cut lost no injected 100–1000 m event and 3.6 % at 50 m (all below SNR 4.2).
+
 `shape_veto_chi2(weighting="empirical")` weights the residuals with the same sigma, and
 `calibrate_chi2_threshold` sets `max_chi2_reduced` from off-source lags. The injection
 Monte Carlo normalises each short trial slice with the sigma measured once on the whole
@@ -461,8 +473,10 @@ uncertain; SNR traces of real runs have σ ≈ 1.1–1.6 and MAD-σ ≈ 1.03
 ## How often does noise look like an occultation?
 
 `kbo-night mimic 2025-12-16` (or `kbo mimic --night 2025-12-16`; none = all nights)
-searches every logged star run with three corrections (raw, `dc_detrend`,
-`dc_despike`), keeps all candidates above SNR 3 and writes `outputs/mimic/<nights>/`. The templates of each channel are the
+searches every logged star run with `veto_fast+whitened` (since 2026-12-15: whitening built from the whole run with
+its fast excursions interpolated over, the bank reshaped by it, candidates inside the excursions vetoed and their time
+left out of the live time; `--corrections` takes any `noise_removal.build_methods_full` name or the legacy raw,
+`highpass`, `dc_detrend`, `dc_despike`), keeps all candidates above SNR 3 and writes `outputs/mimic/<nights>/`. The templates of each channel are the
 Fresnel patterns of the star seen through that telescope's response (`mimic.bank_instrument`: atmosphere × telescope, as the injections of
 `min_size`) for a KBO 39 AU from the Earth; `--band-templates` gives the 320-450 nm trapezoid and 40 AU of the older search:
 
@@ -502,37 +516,69 @@ template family; they will change as nights are added.
 
 ## Which noise removal costs the least detection power?
 
-Figure of merit: efficiency ε(R, mag) at a fixed **real-data** false-alarm rate
-([analysis/noise_removal.py](kbo_occultation/analysis/noise_removal.py),
-[examples/studies/noise_removal_comparison.py](examples/studies/noise_removal_comparison.py),
-tables in `outputs/noise_removal/`). For each method the SNR threshold is set so that the real
-single-telescope FAR is 1 per telescope-hour, then star-only occultations (the sky background
-and pedestal are not dimmed) are injected into the raw run, corrected, and searched with the
-template as the method reshapes it. Methods: Butterworth cutoff scan (0.3–3 Hz), PSD-whitened
-matched filter, DC detrend window (2, 5, 10 s), DC FFT swap (crossover ≤ 0.8 × DC Nyquist:
-0.3 Hz MAGIC, 0.15 Hz LST-1; raised-cosine transition; tapered record ends), and the DC
-despike used as a veto. Cross-telescope common-mode subtraction is deliberately not offered:
-a real event is itself common-mode within ≤ 8 ms.
+The question: which correction of the light curve (high-pass filter, whitening, interpolating over or vetoing the
+excursions, DC-based corrections) detects the most occultations when the detection threshold is set by the real noise?
+Answered in [notebooks/noise_removal_full_run.ipynb](notebooks/noise_removal_full_run.ipynb) (library:
+[analysis/noise_removal.py](kbo_occultation/analysis/noise_removal.py),
+[analysis/excursions.py](kbo_occultation/analysis/excursions.py); plan and choices in
+[noise-removal-full-run-plan.md](noise-removal-full-run-plan.md)).
 
-Efficiency averaged over the 3 logged nights (0.73 telescope-h, 20 injections per run, channel and radius):
+How it is measured:
+- 16 methods on the **full runs** of the 3 logged nights, MAGIC-1 and MAGIC-2 (19 channel-runs, 1.70 telescope-h; 0.57 h in
+  the good-time windows). The headline uses the whole run; the "window" evaluation keeps only the candidates and
+  injections inside the good-time windows of the same searches.
+- Search: matched filter at 5.24 ms bins, sliding 16 s σ, clipped-triangle baseline, the **injected template alone**
+  (one search per radius, no bank, so that only the correction differs), χ²/dof ≤ 2.0 applied after the search.
+- 100 star-only occultations per run, radius (50, 100, 300, 1000 m) and method, at the same random times for every method,
+  with the **measured local star fraction** at the event's time. The corrected injected run is C(real) + [C(seg+event) −
+  C(seg)] on a ±60 s segment (every correction is affine in the signal).
+- **Figure of merit: the efficiency at 1 false alarm per hour.** The threshold is the smallest SNR above which the real
+  candidates (χ² ≤ 2, not vetoed) are at most 1 per hour of **total** run time (vetoed time included; pooled over both
+  telescopes, 1.70 h, so at most one real candidate above it); the efficiency is the fraction of the injected events with a
+  candidate within ±0.05 s at or above it. Ranking at 100 m; 0, 3 and 10 per hour as a check. The older FAR50 view (false
+  alarms at the SNR that half the events reach) is also in the notebook, but it ties five methods at zero.
+- One real candidate is excluded by hand: a 15 ms brightening seen by MAGIC-1, MAGIC-2 and LST-1 at once (HD170263,
+  2026-08-19, 102.85 s), which the real search would reject. Such flashes should be looked for in the real search.
 
-| method | R = 50 m | 100 m | 300 m | 1000 m |
-|---|---|---|---|---|
-| whitened | 0.00 | 0.41 | 1.00 | 1.00 |
-| butter 1 Hz | 0.00 | 0.27 | 1.00 | 1.00 |
-| butter 3 Hz | 0.00 | 0.03 | 1.00 | 1.00 |
-| dc_swap | 0.00 | 0.00 | 0.86 | 1.00 |
-| dc_detrend 5 s | 0.00 | 0.00 | 0.71 | 1.00 |
-| raw / dc_despike veto | 0.00 | 0.00 | 0.42 | 0.99 |
-| dc_detrend 10 s | 0.00 | 0.00 | 0.30 | 1.00 |
+Results (full runs, pooled, efficiency at 1 false alarm per hour; threshold = the SNR that 1 / h sets at 100 m):
 
-- A 3 Hz high-pass is too aggressive: it keeps only 64 % of the white-noise SNR of a 100 m event
-  (R = 1000 m: 54 %), against 89 % at 1 Hz (`check_highpass_signal_safety.py`, template embedded
-  in a 240 s record). The pipeline default `config.HIGHPASS_CUTOFF_HZ` is still 3 Hz; this table
-  favours ≈ 1–2 Hz or whitening.
-- The old DC swap crossed over at 1 Hz, above the 0.5 Hz DC Nyquist; it is now 0.3 Hz.
-- Caveat: the thresholds (10–24) are set by the largest few of ≈ 0.7 telescope-hours of real
-  candidates, so they are noisy; add nights and re-run before changing a default.
+| method | 50 m | 100 m | 300 m | 1000 m | threshold | 100 m, windows |
+|---|---|---|---|---|---|---|
+| whitened | 0.00 | **0.75** | 0.94 | 0.91 | 7.0 | 0.94 |
+| veto_fast + whitened | 0.00 | 0.74 | 0.92 | 0.88 | 6.9 | 0.90 |
+| block_whitened_60s | 0.00 | 0.72 | 0.87 | 0.10 | 7.5 | 0.94 |
+| veto_dc + whitened | 0.00 | 0.65 | 0.86 | 0.80 | 7.4 | 0.88 |
+| butter 3 Hz (old pipeline default) | 0.00 | 0.65 | 0.97 | 0.92 | 7.2 | 0.71 |
+| clean_fast + whitened | 0.00 | 0.64 | 0.90 | 0.85 | 8.1 | 0.92 |
+| butter 2 Hz | 0.00 | 0.52 | 0.98 | 0.96 | 8.2 | 0.57 |
+| swapnyq_detrend_5s | 0.00 | 0.02 | 0.82 | 0.85 | 12.2 | 0.39 |
+| butter 1 Hz | 0.00 | 0.00 | 0.97 | 0.98 | 17.5 | 0.00 |
+| clean_dc + whitened | 0.00 | 0.00 | 0.78 | 0.73 | 22.8 | 0.00 |
+| raw | 0.00 | 0.00 | 0.41 | 0.88 | 16.5 | 0.00 |
+
+- **Whitening wins** at 100 m (75 %, against 65 % for the 3 Hz high-pass; 0 / h: 70 %, 3 / h: 85 %). It is first on
+  MAGIC-2 alone; on MAGIC-1 alone (0.56 h) block whitening, butter 2 Hz and whitening are within ±2 %.
+- **thr50 is not the detection threshold:** for whitened the noise sets the threshold at SNR 7.0, below the 9.1 that half
+  the events reach. Still a quarter of the 100 m events are lost at 1 / h, and nothing is detected at 50 m.
+- **`config.HIGHPASS_CUTOFF_HZ` (pending-fixes item 13):** 3 Hz (65 %) beats 2 Hz (52 %) and 1 Hz (0 %, its 1–3 Hz noise
+  sets the threshold at 17.5). The old good-window table favoured 1–2 Hz. If a Butterworth stays, 3 Hz is right; the gain is
+  in switching the search to whitening, which is now the default (`whitened` in `search_observation`,
+  `veto_fast+whitened` in `kbo-night mimic`, 2026-12-15).
+- **Interpolating over excursions costs efficiency** (the linear fill makes false alarms at the interval edges, which raise
+  the threshold); **vetoing them is neutral** (same threshold, minus the vetoed time).
+- **The χ² cut is needed but a fixed one costs bright events:** whitened at 100 m goes from 38 % without the cut to 75 % at
+  χ² ≤ 2, but at 300 / 1000 m the cut keeps 94 / 91 % against 99 % without it, and block whitening (templates reshaped with
+  the central block's response) keeps only 10 % at 1000 m. A cut that grows with SNR would keep both.
+- The DC swap crossover is ≤ 0.8 × the DC Nyquist (0.3 Hz MAGIC, 0.15 Hz LST-1; it was 1 Hz, above the 0.5 Hz DC Nyquist).
+
+Limits: 1.70 telescope-h, so the 1 / h threshold rests on the one or two strongest real candidates; MAGIC-2 holds 12 of the
+19 runs; the search uses the sliding σ (now the default) and the clipped-triangle baseline (not the default, pending-fixes
+item 17), no duration test (added after this study; the table above is without it) and no template bank (no look-elsewhere over radii), so the thresholds are not those of
+`kbo-night mimic`; LST-1 is not included.
+
+The older study ([examples/studies/noise_removal_comparison.py](examples/studies/noise_removal_comparison.py), good-time
+windows only, 0.73 telescope-h, `outputs/noise_removal/efficiency*.csv` and `thresholds.csv`) is superseded for the
+ranking; it still runs because its `real_candidates.csv` feeds the minimum-size scripts.
 
 ---
 

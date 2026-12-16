@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 from scipy import fft as sfft
 
-from ..config import ORM_ARRAY, TelescopeConfig
+from ..config import ORM_ARRAY, ArrayConfig, TelescopeConfig
 from ..observations.photometry import LightCurve
 from .bands import SIGNAL_BAND_HZ
 from .min_size import (FRAME_S, MinSizeConfig, NoiseProfile, RateCurve, TargetStar, noise_psd, star_radius_from_mag)
@@ -133,7 +133,7 @@ def reference_runs(profiles: Sequence[NoiseProfile], mode: str = "median", chann
 
 def synthetic_profile(night: str, observation: str, channel: str, mag_B: float, cfg: MinSizeConfig, *,
                       noise: str = "white", reference: Optional[NoiseProfile] = None, snr: Optional[float] = None,
-                      snr_dt_s: Optional[float] = None) -> NoiseProfile:
+                      snr_dt_s: Optional[float] = None, array: ArrayConfig = ORM_ARRAY) -> NoiseProfile:
     """
     NoiseProfile of a synthetic run's channel. Conditions (airmass, throughput, PSF containment, k_B) are those of
     ``reference`` (a real profile), else the defaults (``cfg.airmass``, 1, 1, none). ``coloured`` takes the
@@ -149,7 +149,7 @@ def synthetic_profile(night: str, observation: str, channel: str, mag_B: float, 
         raise ValueError("coloured noise needs a reference profile (excess PSD)")
     if snr is not None and (snr <= 0 or not snr_dt_s or snr_dt_s <= 0):
         raise ValueError("snr needs snr > 0 and snr_dt_s > 0")
-    tel: TelescopeConfig = ORM_ARRAY.by_channel(channel)
+    tel: TelescopeConfig = array.by_channel(channel)
     if reference is not None and reference.channel != channel:
         raise ValueError(f"reference profile is channel {reference.channel!r}, not {channel!r}")
     fs_bin = 1.0 / cfg.bin_dt_s
@@ -171,6 +171,28 @@ def synthetic_profile(night: str, observation: str, channel: str, mag_B: float, 
         variance_floor=reference.variance_floor if reference else True)
 
 
+def profile_from_psd(night: str, observation: str, channel: str, mag_B: float, cfg: MinSizeConfig, freq: np.ndarray,
+                     psd_star: np.ndarray, white_sigma: float, *, airmass: Optional[float] = None,
+                     teff_K: float = 10000.0, array: ArrayConfig = ORM_ARRAY) -> NoiseProfile:
+    """
+    NoiseProfile whose noise PSD is a given one (star units, one-sided 1/Hz, on ``freq``): the white level of
+    ``white_sigma`` (per bin) plus the rest, ``S_excess = max(psd_star - 2 white_sigma^2 / fs, 0)``. With
+    ``cfg.excess_scaling == "star"`` (and no S_additive) ``noise_psd`` returns ``max(psd_star, white level)``, so the
+    synthetic run has that PSD. Valid only at its own ``mag_B`` (the white level is fixed by ``white_sigma``, and the
+    excess does not follow the star's magnitude), e.g. the expected LST PSDs of the scaled-MAGIC notebook.
+    """
+    tel: TelescopeConfig = array.by_channel(channel)
+    freq = np.asarray(freq, float)
+    fs = 1.0 / cfg.bin_dt_s
+    excess = np.clip(np.asarray(psd_star, float) - 2.0 * white_sigma ** 2 / fs, 0.0, None)
+    return NoiseProfile(
+        night=night, observation=observation, channel=channel, telescope=tel.name, mag_B=float(mag_B),
+        teff_K=teff_K, dt=cfg.bin_dt_s, freq=freq, S_excess=excess, star_fraction=1.0, star_fraction_model=1.0,
+        sf_source="model", airmass=cfg.airmass if airmass is None else float(airmass), psf_containment=1.0,
+        throughput=1.0, k_B=None, clipped_fraction=0.0, live_s=0.0, white_sigma=float(white_sigma), S_additive=None,
+        variance_floor=True)
+
+
 # ───────────────────────────── stand-ins for the log's runs ─────────────────
 
 @dataclass
@@ -180,9 +202,10 @@ class SyntheticNight:
     channels: List[str]
     dc_report: Optional[str] = None
     optical_filter: Optional[str] = None
+    array: ArrayConfig = ORM_ARRAY
 
     def telescope(self, channel: str) -> TelescopeConfig:
-        return ORM_ARRAY.by_channel(channel)
+        return self.array.by_channel(channel)
 
 
 class SyntheticObservation:

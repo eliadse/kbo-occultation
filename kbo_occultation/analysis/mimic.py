@@ -23,8 +23,12 @@ Details that matter when reading the numbers:
   well above the ~30 Hz signal-band Nyquist) before searching;
 - the SNR is the empirical matched-filter SNR (matched_filter,
   normalization="empirical"), so red noise is not under-counted;
-- the chi2/dof stored per candidate is not used as a veto here (a veto
-  would hide exactly the mimics we want to count);
+- the chi2/dof and the duration ratio (``matched_filter.duration_ratios``)
+  stored per candidate are not used as vetoes here (a veto would hide
+  exactly the mimics we want to count); the excursion veto of a
+  ``veto_*`` correction is, and its intervals leave the live time;
+- the default correction is ``veto_fast+whitened``, built from the whole
+  run, with the template bank reshaped by the whitening;
 - the time-slide background is only defined for coincidences. A single
   telescope's candidate count does not change under a time shift.
 """
@@ -47,12 +51,17 @@ from ..simulation.kinematics import (EARTH_SEMIMAJOR_AXIS_AU, ShadowKinematics,
 from ..simulation.physics import star_radius_from_mag, teff_from_spectral_type
 from .coincidence import (TelescopeSearchResult, accidental_coincidence_rate,
                           coincidence_tolerance_s, match_coincidences)
-from .matched_filter import (Candidate, compute_baseline_and_sigma, find_candidates,
-                             sliding_matched_filter_snr)
+from .matched_filter import (DURATION_STRETCH, Candidate, compute_baseline_and_sigma, duration_ratios,
+                             find_candidates, sliding_matched_filter_snr)
 from .search import _build_correction
 from .surrogates import phase_randomized_lightcurve
 
-CORRECTIONS = ("raw", "dc_detrend", "dc_despike")
+# The default correction: the run's own PSD whitening (built from the run with its fast excursions interpolated over),
+# with candidates inside those excursions vetoed. Ranked best with ``whitened`` by efficiency at 1 false alarm per hour
+# in notebooks/noise_removal_full_run.ipynb (2026-12-15); the DC corrections ranked last. Any name of
+# ``noise_removal.build_methods_full`` works, as do the legacy "raw", "highpass", "dc_detrend" and "dc_despike".
+CORRECTIONS = ("veto_fast+whitened",)
+LEGACY_CORRECTIONS = ("raw", "highpass", "dc_detrend", "dc_despike")
 DC_CORRECTIONS = ("dc_detrend", "dc_despike")
 TAIL_SIGMAS = (3, 5, 7)
 
@@ -75,8 +84,9 @@ class MimicConfig:
     n_reference_times: int = 2000
     seed: int = 0
     sigma_window_s: Optional[float] = None   # window of the empirical filter-output sigma (None = detrend window)
-    sigma_method: str = "blocks"             # empirical_filter_sigma method: "sliding" | "blocks"
+    sigma_method: str = "sliding"            # empirical_filter_sigma method: "sliding" | "blocks" (default until 2026-12-15)
     baseline_method: str = "median"         # compute_baseline_and_sigma method: "clipped_triangle" | "median"
+    duration_stretch: Optional[float] = DURATION_STRETCH   # duration test (``duration_ratios``); None: not computed
     pixel_target: int = 0
     pixels_background: Tuple[int, ...] = (1, 2)
 
@@ -198,8 +208,11 @@ def _template_duration(templates) -> float:
 
 def search_lightcurve(lc: LightCurve, templates, snr_threshold: float,
                       template_duration_s: float, sigma_window_s: Optional[float] = None,
-                      sigma_method: str = "blocks", baseline_method: str = "median",
-                      peak_near: Optional[Tuple[float, float]] = None):
+                      sigma_method: str = "sliding", baseline_method: str = "median",
+                      peak_near: Optional[Tuple[float, float]] = None,
+                      max_chi2_reduced: Optional[float] = None,
+                      duration_stretch: Optional[float] = None,
+                      max_duration_ratio: Optional[float] = None):
     """
     Blind search of one (binned, corrected) light curve with every template.
     Returns (rows, z, calib): candidate dicts (best template per time), the
@@ -210,7 +223,15 @@ def search_lightcurve(lc: LightCurve, templates, snr_threshold: float,
     ``peak_near=(t0, half_width_s)`` adds ``peak_snr``, ``peak_time`` and ``peak_radius_m`` to
     ``calib``: the largest SNR of any template within ``half_width_s`` of ``t0``, whether or not it
     is above ``snr_threshold`` (``nan`` if the window holds no lag). Used by the injection studies.
+    ``max_chi2_reduced``: passed to ``find_candidates`` (shape veto inside the search, before the best
+    template per time is chosen); None (default) keeps every candidate with its chi2.
+    ``duration_stretch``: adds ``duration_ratio`` to every candidate (``matched_filter.duration_ratios``: SNR of its
+    template stretched this many times over its SNR; > 1 for a slow dip). ``max_duration_ratio``: drops the
+    candidates above it inside the search, before the best template per time is chosen (NaN passes); None (default)
+    keeps them with their ratio. Needs ``duration_stretch``.
     """
+    if max_duration_ratio is not None and duration_stretch is None:
+        raise ValueError("max_duration_ratio needs duration_stretch")
     baseline, sigma = compute_baseline_and_sigma(lc.time, lc.signal, template_duration_s, method=baseline_method)
     best: List[dict] = []
     stds, mads = [], []
@@ -229,12 +250,24 @@ def search_lightcurve(lc: LightCurve, templates, snr_threshold: float,
                     peak = {"peak_snr": float(mf.snr[i]), "peak_time": float(mf.time[i]),
                             "peak_radius_m": float(radius)}
         peak_amp = float(np.max(np.abs(mf.template_delta)))
-        for cand in find_candidates(mf, snr_threshold=snr_threshold, chi2_weighting="empirical"):
+        cands = find_candidates(mf, snr_threshold=snr_threshold, chi2_weighting="empirical",
+                                max_chi2_reduced=max_chi2_reduced)
+        ratios = None
+        if duration_stretch is not None and cands:
+            ratios = duration_ratios(lc.time, lc.signal, tt, ti, [c.time_s for c in cands], [c.snr for c in cands],
+                                     duration_stretch, baseline=baseline, sigma=sigma, sigma_window_s=sigma_window_s,
+                                     sigma_method=sigma_method, template_duration_s=template_duration_s)
+        for i, cand in enumerate(cands):
+            if ratios is not None and max_duration_ratio is not None and ratios[i] > max_duration_ratio:
+                continue
             lag = int(np.searchsorted(mf.time, cand.time_s))
             lag = min(lag, len(mf.amp_sigma) - 1)
             amp = cand.snr * mf.amp_sigma[lag] / mf.template_norm
-            best.append({"time_s": cand.time_s, "snr": cand.snr, "chi2_reduced": cand.chi2_reduced,
-                         "radius_m": radius, "depth": float(amp * peak_amp)})
+            row = {"time_s": cand.time_s, "snr": cand.snr, "chi2_reduced": cand.chi2_reduced,
+                   "radius_m": radius, "depth": float(amp * peak_amp)}
+            if duration_stretch is not None:
+                row["duration_ratio"] = float(ratios[i])
+            best.append(row)
     kept: List[dict] = []
     for row in sorted(best, key=lambda r: -r["snr"]):
         if all(abs(row["time_s"] - k["time_s"]) >= template_duration_s for k in kept):
@@ -404,9 +437,38 @@ class MimicResult:
 
 
 def _correct(lc_full: LightCurve, name: str, night, dc_key: str, obs, cfg: MimicConfig):
-    fn = _build_correction(name, {dc_key: night.dc_report} if night.dc_report else None, dc_key, 1.0)
-    corrected = good_time_lightcurve(fn(lc_full), obs.good_time)
-    return bin_lightcurve(corrected, cfg.bin_samples)
+    """
+    (corrected, good-time cropped, binned light curve; the ``noise_removal.Method`` or None). A legacy name
+    (``LEGACY_CORRECTIONS``) goes through ``search._build_correction`` (its "highpass" at 1 Hz) and searches with the raw
+    bank; any other name is built by ``noise_removal.build_methods_full`` from the *whole* run ``lc_full`` (the whitening
+    response and the excursions are measured on it), and the caller reshapes the bank and applies its veto.
+    """
+    if name in LEGACY_CORRECTIONS:
+        fn = _build_correction(name, {dc_key: night.dc_report} if night.dc_report else None, dc_key, 1.0)
+        return bin_lightcurve(good_time_lightcurve(fn(lc_full), obs.good_time), cfg.bin_samples), None
+    from .noise_removal import build_methods_full          # noise_removal imports this module
+    methods = build_methods_full(lc_full, night.dc_report, dc_key, include=[name])
+    if name not in methods:
+        raise ValueError(f"correction {name!r} needs a DC report")
+    method = methods[name]
+    return bin_lightcurve(good_time_lightcurve(method.correct(lc_full), obs.good_time), cfg.bin_samples), method
+
+
+def _not_vetoed(rows: List[dict], method) -> List[dict]:
+    """``rows`` without the candidates inside ``method``'s veto (all of them without a method)."""
+    if method is None or not rows:
+        return rows
+    from .noise_removal import _vetoed
+    vet = _vetoed(np.array([r["time_s"] for r in rows], dtype=float), method)
+    return [r for r, v in zip(rows, vet) if not v]
+
+
+def _live_s(lc: LightCurve, method) -> float:
+    """Searched time of ``lc``, without the time inside ``method``'s veto intervals."""
+    from .excursions import interval_fraction
+    live = len(lc.time) * lc.dt
+    iv = getattr(method, "veto_intervals", None)
+    return live * (1.0 - interval_fraction(lc.time, iv)) if iv is not None and len(iv) else live
 
 
 def run_mimic(log, nights=None, cfg: Optional[MimicConfig] = None, *, include_excluded: bool = False,
@@ -436,27 +498,36 @@ def run_mimic(log, nights=None, cfg: Optional[MimicConfig] = None, *, include_ex
                 if corr in DC_CORRECTIONS and not night.dc_report:
                     continue
                 say(f"{night.name} {obs.name} {corr}")
-                lcs, real_rows = {}, {}
+                lcs, meth, bank = {}, {}, {}
                 try:
                     for ch in night.channels:
-                        lcs[ch] = _correct(lcs_full[ch], corr, night, night.telescope(ch).dc_key, obs, cfg)
+                        lcs[ch], meth[ch] = _correct(lcs_full[ch], corr, night, night.telescope(ch).dc_key, obs, cfg)
                 except (ValueError, KeyError) as e:      # e.g. no DC data for this telescope
                     say(f"  skipped: {e}")
                     continue
+                for ch in night.channels:                # the bank as the correction reshapes it (whitening does)
+                    if meth[ch] is None:
+                        bank[ch] = templates[ch]
+                    else:
+                        from .noise_removal import ComparisonConfig, reshaped_templates
+                        bank[ch] = reshaped_templates(lcs_full[ch], meth[ch], templates[ch], v,
+                                                      ComparisonConfig(mimic=cfg))
                 key = {"night": night.name, "observation": obs.name, "correction": corr}
-                live = max(len(lc.time) * lc.dt for lc in lcs.values())
+                live = max(_live_s(lc, meth[ch]) for ch, lc in lcs.items())
                 live_rows.append({**key, "kind": "real", "live_s": live, "n_tel": len(lcs)})
 
                 # ---- real data: candidates, aux features, tails
                 real_tel = {}
                 zs = {}
                 for ch, lc in lcs.items():
-                    rows, z, calib = search_lightcurve(lc, templates[ch], cfg.snr_threshold, dur, cfg.sigma_window_s,
+                    rows, z, calib = search_lightcurve(lc, bank[ch], cfg.snr_threshold, dur, cfg.sigma_window_s,
                                                        sigma_method=cfg.sigma_method,
-                                                       baseline_method=cfg.baseline_method)
+                                                       baseline_method=cfg.baseline_method,
+                                                       duration_stretch=cfg.duration_stretch)
+                    rows = _not_vetoed(rows, meth[ch])
                     calib_rows.append({**key, "kind": "real", "channel": ch, **calib})
                     zs[ch] = z
-                    real_tel[ch] = (rows, len(lc.time) * lc.dt)
+                    real_tel[ch] = (rows, _live_s(lc, meth[ch]))
                     feats = aux.features(ch, [r["time_s"] for r in rows]) if rows else None
                     for i, r in enumerate(rows):
                         flags = _flags_from_features({k: x[i:i + 1] for k, x in feats.items()}, p90[ch])
@@ -493,12 +564,14 @@ def run_mimic(log, nights=None, cfg: Optional[MimicConfig] = None, *, include_ex
                     surr_tel = {}
                     for ch, lc in lcs.items():
                         sur = phase_randomized_lightcurve(lc, rng)
-                        rows, z, calib = search_lightcurve(sur, templates[ch], cfg.snr_threshold, dur,
+                        rows, z, calib = search_lightcurve(sur, bank[ch], cfg.snr_threshold, dur,
                                                            cfg.sigma_window_s, sigma_method=cfg.sigma_method,
-                                                           baseline_method=cfg.baseline_method)
+                                                           baseline_method=cfg.baseline_method,
+                                                           duration_stretch=cfg.duration_stretch)
+                        rows = _not_vetoed(rows, meth[ch])    # the same live time as the real data
                         calib_rows.append({**key, "kind": "surrogate", "channel": ch, **calib})
                         surr_zs[ch].append(z)
-                        surr_tel[ch] = (rows, len(lc.time) * lc.dt)
+                        surr_tel[ch] = (rows, _live_s(lc, meth[ch]))
                         for r in rows:
                             cand_rows.append({**key, "kind": "surrogate", "k": k, "channel": ch,
                                               "telescope": ORM_ARRAY.by_channel(ch).name, **r})

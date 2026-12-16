@@ -88,10 +88,19 @@ recorded in the git history (commits `8161b09`, `7d90d42`).
 ## Analysis
 
 12. **Mean-based vs detrended SNR gap.** Find out why `mean_*` and `detr` differ so much on real data.
-13. **High-pass default** (`config.HIGHPASS_CUTOFF_HZ = 3.0`). Re-run
-   `examples/studies/noise_removal_comparison.py` with more nights before changing it: the current ranking
-   rests on 0.73 telescope-hours.
-17. **Search σ / baseline defaults** (`MimicConfig.sigma_method = "blocks"`, `baseline_method = "median"`; added 2026-12-14).
+13. **High-pass default** (`config.HIGHPASS_CUTOFF_HZ = 3.0`). Measured on the full runs (1.70 telescope-hours) by
+   `notebooks/noise_removal_full_run.ipynb` (2026-12-15), which supersedes the 0.73 telescope-hour ranking. Efficiency at
+   1 false alarm per hour for 100 m: 3 Hz 0.65, 2 Hz 0.52, 1 Hz 0.00, so 3 Hz is the right Butterworth; the whitened search
+   reaches 0.75. **Done 2026-12-15 (user):** the searches default to whitening: `search_observation(correction="whitened")`,
+   `mimic.CORRECTIONS = ("veto_fast+whitened",)` (also the `kbo-night mimic --corrections` default; the DC corrections are
+   no longer run by default). `HIGHPASS_CUTOFF_HZ` stays for the "highpass" option. `search_observation`'s bank is now
+   50, 100, 300, 500, 1000 m. Not re-run yet: `kbo-night mimic` (its FAR tables in outputs/mimic are from the DC
+   corrections and the blocks σ).
+17. **Search σ / baseline defaults** (added 2026-12-14). **σ switched 2026-12-15 (user):** `sigma_method="sliding"` is now the
+   default of `empirical_filter_sigma`, `sliding_matched_filter_snr`, `search_lightcurve` and `MimicConfig`. **The baseline is
+   left for later** (`baseline_method="median"` still the default). Consequence still open: `SNR_CALIBRATION` (min_size) was
+   fitted with the blocks σ, so it is stale until the min-size calibration is re-run (`refresh_good_time.py` chain, long).
+   The min-size predictor keeps the good-time windows on purpose (best-case noise for the upper limits). Notes from before:
    - The full-run noise-removal study (`noise-removal-full-run-plan.md`) uses `sigma_method="sliding"` (16 s = 20 template
      durations) and `baseline_method="clipped_triangle"` as notebook parameters; the defaults are unchanged, so `kbo-night mimic`,
      `min_size` and the old comparison still use the blocks σ and the median baseline.
@@ -101,6 +110,23 @@ recorded in the git history (commits `8161b09`, `7d90d42`).
      full-run excursion results.
    - If they hold: switch the defaults, re-run mimic and the min-size calibration (`refresh_good_time.py` chain), and update
      `SNR_CALIBRATION`.
+18. **Search vetoes found by the full-run study** (`notebooks/noise_removal_full_run.ipynb`, 2026-12-15).
+   - **Duration test added 2026-12-15** (user: slow dips must not raise the threshold). `matched_filter.duration_ratios`:
+     the candidate's template stretched ×4, ratio of SNRs; cut at `MAX_DURATION_RATIO = 1.5` inside `search_observation` and
+     in the `noise_removal` summaries (`apply_shape_cuts`), stored by `search_lightcurve(duration_stretch=)` /
+     `MimicConfig.duration_stretch`. Set on 4 runs (whitened, 100 injections per radius): no injected 100–1000 m event
+     lost, 3.6 % at 50 m (below SNR 4.2); it removes the slow dips of HD-8837 (7.04, ratio 2.16) and HD-4335 (6.78, 1.65),
+     so whitened's 1 / h threshold at 100 m should fall from 7.04 to ~6.6 (the HD199102 step, ratio 0.80, stays). To
+     confirm: re-run the full-run notebook without its cache (the cached tables have no `duration_ratio`, so the summaries
+     skip the cut with a warning; ~70 min plus the extra filter per template).
+   - The χ² cut (decision left for later) is needed (whitened, 100 m, efficiency at 1 / h: 0.38 without it, 0.75 at χ² ≤ 2) but a fixed one drops
+     bright events: whitened keeps 91 % of 1000 m events (99 % without the cut), the block whitener 10 %. A cut that grows
+     with SNR (or a χ² calibrated per template) would keep both.
+   - Interpolating over excursions (`fill_intervals`, linear, no noise) makes false alarms at the interval edges (all 17 of
+     `clean_dc+whitened` within 0.1 s of an edge). Not used by the pipeline; fix (add noise, taper) only if cleaning is wanted.
+   - Look out for flashes in the real search: a 15 ms brightening seen by MAGIC-1, MAGIC-2 and LST-1 (HD170263, 2026-08-19,
+     102.85 s) gives dip-like candidates by ringing (excluded by hand in the study, `EXCLUDE_REAL`). A positive-flash veto,
+     or a check of the light curve around every candidate, would catch this class.
 
 ## Legacy search path
 
@@ -119,6 +145,8 @@ recorded in the git history (commits `8161b09`, `7d90d42`).
       the input of `upper_limits`;
     - both Monte Carlos re-correct the whole run for every trial and method (`noise_removal` re-corrects only a
       ±60 s window, exact for affine corrections).
+    - 2026-12-15: `search_observation` now defaults to whitening (templates reshaped through it), the 50–1000 m bank,
+      the sliding σ and the duration test; the other differences above (templates, binning, χ² weights) remain.
     - Fix: rebuild `search_observation` on `mimic.star_bank` + `search_lightcurve`, and the array efficiency on
       `noise_removal.injection_efficiency_array` + `min_size.measured_efficiency`; or deprecate the legacy path.
 

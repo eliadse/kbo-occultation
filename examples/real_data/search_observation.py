@@ -4,8 +4,8 @@ End-to-end blind coincidence search on one observation -- the entry
 point for processing real (on-ecliptic) data, exercised here on a
 benchmark-star file.
 
-Loads all three channels (C=MAGIC-1, A=MAGIC-2, B=LST-1), applies a
-high-pass correction, runs the per-telescope matched-filter search over
+Loads all three channels (C=MAGIC-1, A=MAGIC-2, B=LST-1), whitens each
+with its own PSD (the default correction), runs the per-telescope matched-filter search over
 a small grid of template radii, demands >= MIN_NTEL telescopes in
 coincidence, and measures the accidental-coincidence background with
 time shifts. On a benchmark star (no KBOs expected) any surviving
@@ -14,7 +14,7 @@ false-positive rate is measured.
 """
 
 from kbo_occultation.observations.log import load_observation_log
-from kbo_occultation.config import HIGHPASS_CUTOFF_HZ, BandpassConfig, GridConfig, NumericalConfig, StarConfig
+from kbo_occultation.config import BandpassConfig, GridConfig, NumericalConfig, StarConfig
 from kbo_occultation.analysis.search import search_observation
 
 # The observation to use, by night and name in observation_log.yaml.
@@ -33,8 +33,7 @@ result = search_observation(
     band=BandpassConfig(300.0, 650.0, 25),
     grid=GridConfig(x_max_m=4000, n_x=800),
     numerics=NumericalConfig(n_r_grid=3000),
-    correction="highpass",
-    highpass_cutoff_hz=HIGHPASS_CUTOFF_HZ,
+    correction="whitened",          # the default; "highpass" (config.HIGHPASS_CUTOFF_HZ) is the old one
     min_ntel=2,
     n_background_shifts=100,
 )
