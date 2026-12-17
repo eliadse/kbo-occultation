@@ -4,7 +4,7 @@ import pytest
 
 from kbo_occultation.analysis import min_size as ms
 from kbo_occultation.analysis import synthetic as sy
-from kbo_occultation.config import LST_ARRAY, ORM_ARRAY
+from kbo_occultation.config import COINCIDENCE_JITTER_S, LST_ARRAY, ORM_ARRAY
 
 
 @pytest.fixture(scope="module")
@@ -16,7 +16,7 @@ def test_lst_array_geometry_and_tolerance(cfg):
     assert LST_ARRAY.channels() == ("L1", "L2", "L3", "L4")
     assert LST_ARRAY.max_baseline_m() == pytest.approx(177.8, abs=0.1)                 # LST-1 to LST-4
     v = cfg.velocity_mps()
-    assert cfg.tolerance_s(LST_ARRAY) == pytest.approx(LST_ARRAY.max_baseline_m() / v + 0.075)
+    assert cfg.tolerance_s(LST_ARRAY) == pytest.approx(LST_ARRAY.max_baseline_m() / v + COINCIDENCE_JITTER_S)
     assert cfg.tolerance_s() == cfg.tolerance_s(ORM_ARRAY)                             # default unchanged
 
 

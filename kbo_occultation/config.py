@@ -20,12 +20,18 @@ DC_TRANSITION_FRAC = 0.5
 DC_DETREND_WINDOW_S = 10.0
 
 # Timing allowance of the coincidence window (coincidence.coincidence_tolerance_s), on top of the shadow
-# travel time between telescopes. Measured on the real-data array injections of the min-size calibration
-# (2025-12-16, 2026-03-08, 2026-08-19; 50-400 m, raw / whitened / butter_1): the recovered events of two
-# channels lie within 30 ms of each other (single channel |t - t0| < 50 ms), no pair falls at 75-100 ms,
-# and beyond that there are only noise candidates (150-800 ms). 75 ms sits in that gap. The old allowance,
-# half the template span (0.4 s for the +-10 km templates), was set by the grid, not by the event.
-COINCIDENCE_JITTER_S = 0.075
+# travel time between telescopes (148.3 m / 25.07 km/s = 5.9 ms for ORM_ARRAY: total window 35.9 ms).
+# Set 2026-12-16 (was 75 ms) from examples/studies/coincidence_window_scan.py, which reprocesses the min-size
+# calibration injections (7 three-telescope runs, 25 km/s) and the real candidate lists: at a fixed false-alarm
+# rate a narrower window lowers the 2-of-3 threshold, and real coincidences are only lost below a total window
+# of ~15 ms. Whitened 2-of-3 R50 at 1 / h: 65.3 m (20 ms total), 66.4 m (30 ms), 67.1 m (35.9 ms), 69.0 m
+# (80.9 ms); butter_1: 70.1 / 70.5 / 71.1 / 76.6 m. 30 ms keeps margin over the 15-20 ms optimum for larger
+# delays (up to ~10 ms on off-ecliptic fields) and slower events. The per-channel timing scatter is a few ms
+# (95 % within 6-19 ms at SNR 4.5-6, larger for bigger stars, ~1/SNR). It is a constant in seconds, valid at
+# the opposition speed of every current search: see pending-fixes.md item 19 for scaling it with the event
+# time scale. History: half the template span (0.4 s) until 2026-12-04, then 75 ms (the gap between real
+# pairs and noise candidates in the calibration).
+COINCIDENCE_JITTER_S = 0.030
 
 @dataclass
 class KBOConfig:

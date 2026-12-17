@@ -34,7 +34,7 @@ recorded in the git history (commits `8161b09`, `7d90d42`).
    - Both use the Earth's centre (barycentric velocity, or the mean orbital speed). The `location` argument only
      expresses the drift direction in ENU. The ORM moves at 408 m/s.
    - HD 175754 at opposition, 39 AU (added 2026-11-25): at transit v = 24.60 → 25.01 km/s with the site velocity
-     (+1.7 %), direction 0.1–0.3°. Inter-telescope delays change ~0.1 ms against a 405 ms window, and the event
+     (+1.7 %), direction 0.1–0.3°. Inter-telescope delays change ~0.1 ms against a 35.9 ms window (item 19), and the event
      rate goes up 1.7 %, so it is negligible at opposition.
    - It would matter away from opposition, near the stationary points, where v drops to a few km/s.
    - Fix: an `include_rotation` flag that subtracts perp(v_site), with `v_site` from `location.get_gcrs_posvel(t)`.
@@ -127,6 +127,25 @@ recorded in the git history (commits `8161b09`, `7d90d42`).
    - Look out for flashes in the real search: a 15 ms brightening seen by MAGIC-1, MAGIC-2 and LST-1 (HD170263, 2026-08-19,
      102.85 s) gives dip-like candidates by ringing (excluded by hand in the study, `EXCLUDE_REAL`). A positive-flash veto,
      or a check of the light curve around every candidate, would catch this class.
+
+19. **Coincidence timing allowance is a constant in seconds** (`config.COINCIDENCE_JITTER_S = 0.030`, set 2026-12-16,
+    `coincidence.coincidence_tolerance_s`; study: `examples/studies/coincidence_window_scan.py`).
+    - The per-channel timing scatter scales with the event's time scale and 1 / SNR: at 25 km/s, 95 % of the recovered
+      injections lie within 6–10 ms of the injection (SNR 4.5–6) for 0.014–0.024 mas stars and 13–19 ms for
+      0.037–0.049 mas, and 2–4 ms (bin-limited, 5.24 ms bins) above SNR 10. The projected stellar radius at 39 AU
+      (0.4–1.4 km) is comparable to F = 1.2 km, so the width is ~√(F² + r*²) / v, not F / v alone.
+    - Every current search uses the opposition speed (25.07 km/s) and Δ = 39 AU, so a constant is equivalent today.
+      It would be too tight for slower shadows (real-geometry speeds, ~15 km/s on the March fields, a few km/s near the
+      stationary points) and loose for faster ones, and does not follow the band (SII: F ≈ 16 % larger).
+    - F / v itself (≈ 48 ms at 500 nm) is too wide: the scan's best allowance at 25 km/s is 14–24 ms (≈ 0.3–0.5 F / v).
+    - Possible change: `τ = |b|max / v + max(c · √(F² + r*²) / v, 2 bins)`, c ≈ 0.3 fixed from the scan (13–19 ms at
+      25 km/s for small–large stars), per star bank (`star_bank` knows r*); or simply `c · F / v` with c ≈ 0.4.
+    - Not testable with the existing injections (all at 25 km/s): first run calibration injections at a second speed
+      (e.g. 12 km/s) on a few runs and check that the scatter scales as 1 / v.
+    - Related, found in the same study: the span cut `max_pairwise_dt_s = τ` gives no gain for 2-of-3 (accidentals
+      unchanged, efficiency lost below ~15 ms because clusters are dropped whole); and `min_size.coincidence_rate` uses
+      a (2τ)^(k−1) window, while single-linkage chaining gives 6τ² (k = 3) and 24τ³ (k = 4): the 3-of-n / 4-of-n
+      analytic rates are 1.5× / 3× low (2-of-n is exact).
 
 ## Legacy search path
 

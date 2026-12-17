@@ -426,8 +426,10 @@ The pipeline stages are:
 3. Simulate a template dip for each KBO radius (50, 100, 300, 500 and 1000 m by default).
 4. Slide each template over the light curve (matched filter) to get SNR(t); the empirical σ is the sliding one.
 5. Apply a χ² shape veto and the duration test (below).
-6. Keep events seen by at least `min_ntel` telescopes within the light-travel +
-   cabling tolerance.
+6. Keep events seen by at least `min_ntel` telescopes within the coincidence window
+   (`coincidence.coincidence_tolerance_s`): the largest shadow travel time between the telescopes
+   (baseline / shadow velocity, 5.9 ms for MAGIC-1–LST-1 at 25 km/s) plus a timing allowance for the
+   per-telescope candidates (`config.COINCIDENCE_JITTER_S`, 30 ms), 35.9 ms in all.
 7. Estimate the accidental-coincidence rate from many time shifts.
 
 On a benchmark star, where no KBOs are expected, any surviving coincidence is an
