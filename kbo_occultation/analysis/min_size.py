@@ -40,6 +40,7 @@ import warnings
 import zlib
 from dataclasses import dataclass, field, replace
 from itertools import combinations
+from math import factorial
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -692,6 +693,15 @@ class RateCurve:
             return float(np.sum(self.snr > s)) / self.hours
         return self._amp * float(np.exp(-(s - self._s_tail) / self._scale))
 
+    def rate_array(self, s: np.ndarray) -> np.ndarray:
+        """``rate`` at every element of ``s`` (vectorised)."""
+        s = np.asarray(s, dtype=float)
+        if len(self.snr) == 0:
+            return np.zeros(s.shape)
+        counts = len(self.snr) - np.searchsorted(self.snr[::-1], s, side="right")      # candidates with snr > s
+        return np.where(s <= self._s_tail, counts / self.hours,
+                        self._amp * np.exp(-(s - self._s_tail) / self._scale))
+
     def extrapolated(self, s: float) -> bool:
         return len(self.snr) == 0 or s > self._s_tail
 
@@ -748,60 +758,127 @@ def single_threshold(curve: RateCurve, far_per_hr: float, floor: float = SNR_FLO
     return s, curve.extrapolated(s)
 
 
-def coincidence_rate(curves: Mapping[str, RateCurve], s: float, tolerance_s: float, min_ntel: int = 2) -> float:
+def coincidence_rate(curves: Mapping[str, RateCurve], s: float, tolerance_s: float, min_ntel: int = 2,
+                     span_cut: bool = False) -> float:
     """
-    Accidental rate [1/h] of coincidences of ``min_ntel`` of the telescopes at a common threshold ``s``:
-    sum over telescope subsets of r_ref * prod_other (2 tau r_j), tau the coincidence window.
+    Accidental rate [1/h] of events of ``min_ntel`` or more of the telescopes at a common threshold ``s``, for
+    independent Poisson streams of rates r_j (``RateCurve.rate``) and the matching of
+    ``coincidence.match_coincidences`` with window tau = ``tolerance_s`` (no veto on more telescopes).
+
+    ``match_coincidences`` is single linkage: the candidates of all telescopes, pooled in time, form a cluster while
+    every gap is < tau, and the cluster is an event if it holds candidates of >= ``min_ntel`` distinct telescopes.
+    For Poisson streams the pooled process has rate R = sum r_j; a cluster starts at rate R exp(-R tau) and holds n
+    candidates with probability q^(n-1) (1 - q), q = 1 - exp(-R tau), each from telescope j with probability
+    p_j = r_j / R. The probability that the n labels use exactly the set S of telescopes follows from
+    A(T) = (1 - q) P_T / (1 - q P_T) (all labels in T, P_T = sum_{j in T} p_j) by inclusion-exclusion, and the rate is
+    R exp(-R tau) sum_{|S| >= k} P(exactly S). This is exact, and it is the leading-order
+    sum over subsets of k! tau^(k-1) prod r_j (k! orderings of the k telescopes in time, k - 1 independent gaps below
+    tau, each with probability r tau) times 1 - O(R tau): the 4-fold chains are counted by 4 triples there, the
+    3-fold by 3 pairs (Monte Carlo through ``match_coincidences``, 4 streams: the leading-order formula is 10 % high
+    at r tau = 0.02 and 25 % at 0.05; this one agrees within the Monte Carlo error).
+
+    ``span_cut`` (``max_pairwise_dt_s`` = tau: latest minus earliest member time <= tau, the members being the
+    highest-SNR candidate of each telescope): the leading order falls from k! to k (the earliest telescope is the
+    reference, the others fall within tau after it), a factor 1/(k-1)!, which is applied to the exact chain rate. That
+    is an approximation, a few percent high at r tau = 0.05 (tested in tests/unit/test_lst4.py).
     """
-    rates = {ch: c.rate(s) for ch, c in curves.items()}
-    two_tau_h = 2.0 * tolerance_s / 3600.0
-    total = 0.0
-    for subset in combinations(rates, min_ntel):
-        total += float(np.prod([rates[ch] for ch in subset])) * two_tau_h ** (min_ntel - 1)
-    return total
+    rates = np.array([c.rate(s) for c in curves.values()], float) / 3600.0        # per second
+    tau = float(tolerance_s)
+    big_r = float(rates.sum())
+    n = len(rates)
+    if big_r <= 0.0 or min_ntel > n:
+        return 0.0
+    if n > 14:
+        raise ValueError("coincidence_rate: more than 14 telescopes")
+    p = rates / big_r
+    q = 1.0 - np.exp(-big_r * tau)
+    masks = np.arange(1 << n)
+    p_t = np.zeros(1 << n)
+    for j in range(n):
+        p_t += p[j] * ((masks >> j) & 1)
+    a = (1.0 - q) * p_t / (1.0 - q * p_t)                                         # P(every label in T); a[0] = 0
+    e = a.copy()
+    for j in range(n):                                                          # Moebius transform: P(labels = exactly S)
+        has = ((masks >> j) & 1).astype(bool)
+        e[has] -= e[masks[has] ^ (1 << j)]
+    size = np.zeros(1 << n, dtype=int)
+    for j in range(n):
+        size += (masks >> j) & 1
+    chain = big_r * np.exp(-big_r * tau) * float(e[size >= min_ntel].sum())       # per second
+    if span_cut:
+        chain /= factorial(min_ntel - 1)
+    return chain * 3600.0
 
 
 def coincidence_threshold(curves: Mapping[str, RateCurve], tolerance_s: float, far_per_hr: float,
-                          min_ntel: int = 2, floor: float = SNR_FLOOR) -> Tuple[float, bool]:
+                          min_ntel: int = 2, floor: float = SNR_FLOOR, span_cut: bool = False) -> Tuple[float, bool]:
     """
     Common per-telescope SNR threshold at which the accidental ``min_ntel``-fold coincidence rate
-    of independent streams is ``far_per_hr``, and whether any telescope's rate there is extrapolated.
+    of independent streams (``coincidence_rate``, ``span_cut`` as there) is ``far_per_hr``, and whether any
+    telescope's rate there is extrapolated. ``floor``: the lowest threshold returned (the search's candidate floor).
     """
     if min_ntel > len(curves):
         raise ValueError(f"min_ntel={min_ntel} but only {len(curves)} telescopes")
-    s = _solve_threshold(lambda x: coincidence_rate(curves, x, tolerance_s, min_ntel), far_per_hr, floor)
+    s = _solve_threshold(lambda x: coincidence_rate(curves, x, tolerance_s, min_ntel, span_cut), far_per_hr, floor)
     return s, any(c.extrapolated(s) for c in curves.values())
 
 
 # ───────────────────────────── detection probability and R50 ────────────────
 
 def array_threshold(curves: Mapping[str, RateCurve], channels: Sequence[str], k: int, far_per_hr: float,
-                    tolerance_s: float) -> Tuple[float, bool]:
+                    tolerance_s: float, floor: float = SNR_FLOOR, span_cut: bool = False) -> Tuple[float, bool]:
     """Per-telescope SNR threshold at ``far_per_hr`` for ``k`` of the ``channels``: single_threshold if k = 1, else
     coincidence_threshold. Returns (threshold, extrapolated)."""
     sub = {ch: curves[ch] for ch in channels}
     if k == 1:
-        return single_threshold(sub[channels[0]], far_per_hr)
-    return coincidence_threshold(sub, tolerance_s, far_per_hr, k)
+        return single_threshold(sub[channels[0]], far_per_hr, floor)
+    return coincidence_threshold(sub, tolerance_s, far_per_hr, k, floor, span_cut)
 
 
 def array_threshold_by_radius(curves_by_radius: Mapping[float, Mapping[str, RateCurve]], channels: Sequence[str], k: int,
-                              far_per_hr: float, tolerance_s: float, radii: Sequence[float]) -> np.ndarray:
+                              far_per_hr: float, tolerance_s: float, radii: Sequence[float],
+                              floor: float = SNR_FLOOR, span_cut: bool = False) -> np.ndarray:
     """
     ``array_threshold`` of the matched search, one rate curve per template radius (``curves_by_radius[R]``): the
     threshold at every radius of ``radii``, log-R interpolated between the radii that have a curve and constant
     beyond them.
     """
     nodes = sorted(float(r) for r in curves_by_radius)
-    thr = [array_threshold(curves_by_radius[r], channels, k, far_per_hr, tolerance_s)[0] for r in nodes]
+    thr = [array_threshold(curves_by_radius[r], channels, k, far_per_hr, tolerance_s, floor, span_cut)[0] for r in nodes]
     return np.interp(np.log(np.asarray(radii, float)), np.log(nodes), thr)
 
 
+def survival_probability(snr: np.ndarray, threshold: float, snr_scatter: float, dead_time_s: float,
+                         curve: "RateCurve") -> np.ndarray:
+    """
+    P(a telescope lists the event) for an expected SNR ``snr`` (any shape): its SNR y is Gaussian (sigma
+    ``snr_scatter``) and the event is listed if y >= ``threshold`` and no noise candidate above y lies within
+    +-``dead_time_s`` of it (``find_candidates`` keeps the highest peak of every ``dead_time_s``): with noise
+    candidates above y at the Poisson rate r(>y) of ``curve`` (per hour),
+    P = int_threshold^inf N(y; snr, sigma) exp(-2 dead_time_s r(>y)) dy, on a grid.
+    """
+    x = np.asarray(snr, float)
+    sig = float(snr_scatter)
+    top = max(float(np.nanmax(x)) if x.size else threshold, threshold) + 8.0 * sig
+    y = np.arange(threshold, top + 0.05 * sig, 0.05 * sig)
+    keep = np.exp(-2.0 * dead_time_s * curve.rate_array(y) / 3600.0)
+    z = (y[None, :] - x.reshape(-1, 1)) / sig
+    dens = np.exp(-0.5 * z * z) / (sig * np.sqrt(2.0 * np.pi))
+    w = np.full(len(y), y[1] - y[0])                                  # trapezoid weights on the uniform grid
+    w[[0, -1]] *= 0.5
+    return ((dens * keep[None, :]) @ w).reshape(x.shape)
+
+
 def detection_probability(snr_by_tel: Mapping[str, np.ndarray], threshold, min_ntel: int,
-                          snr_scatter: float = 1.0) -> np.ndarray:
+                          snr_scatter: float = 1.0, dead_time_s: Optional[float] = None,
+                          rates: "Optional[Mapping[str, RateCurve] | RateCurve]" = None) -> np.ndarray:
     """
     P(at least ``min_ntel`` telescopes above their threshold) per radius, each SNR Gaussian around its
     expected value. ``threshold``: a number, or {telescope: number}.
+
+    ``dead_time_s`` with ``rates`` ({telescope: RateCurve}, or one RateCurve for all): a telescope also needs no
+    noise candidate above the event's SNR within +-``dead_time_s`` (``survival_probability``); the search keeps one
+    peak per ``dead_time_s``, so a noise peak just above the event takes its slot. None (default): no such loss.
 
     A telescope's SNR is (n_radii,) or, with time-resolved noise, (n_block, n_radii): the probability is
     then computed per block (the same event time in every telescope) and averaged over the blocks that are
@@ -817,12 +894,18 @@ def detection_probability(snr_by_tel: Mapping[str, np.ndarray], threshold, min_n
             raise ValueError("no time block is usable in every telescope")
         tels = list(arrs)
         per_block = [detection_probability({t: stack[i, b] for i, t in enumerate(tels)}, threshold, min_ntel,
-                                           snr_scatter) for b in np.flatnonzero(ok)]
+                                           snr_scatter, dead_time_s, rates) for b in np.flatnonzero(ok)]
         return np.mean(per_block, axis=0)
     probs = []
     for tel, snr in arrs.items():
         thr = threshold[tel] if isinstance(threshold, Mapping) else threshold
-        probs.append(ndtr((snr - thr) / snr_scatter))
+        if dead_time_s:
+            if rates is None:
+                raise ValueError("dead_time_s needs rates")
+            curve = rates[tel] if isinstance(rates, Mapping) else rates
+            probs.append(survival_probability(snr, float(thr), snr_scatter, dead_time_s, curve))
+        else:
+            probs.append(ndtr((snr - thr) / snr_scatter))
     n = len(probs)
     dist = np.zeros((n + 1, len(probs[0])))
     dist[0] = 1.0
@@ -1129,7 +1212,8 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
                   n_trials: Optional[int] = None, seed: int = 0, bank=None,
                   patterns: Optional[dict] = None,
                   full_candidates: Optional[list] = None,
-                  matched: bool = False, array=ORM_ARRAY) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+                  matched: bool = False, array=ORM_ARRAY,
+                  candidate_window_s: Optional[float] = None) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Array injections of one run and one correction (``noise_removal.injection_efficiency_array``).
 
@@ -1151,6 +1235,8 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
     radius (``full_candidates`` rows carry the template radius, ``run_calib`` has a ``radius_m`` column: the false-alarm
     rate of each template, ``synthetic.rate_curves_from_candidates(by=(..., "radius_m"))``). ``bank`` is not allowed then.
     ``array``: the telescope array whose positions give the shadow delays (``config.LST_ARRAY`` for the 4-LST studies).
+    ``candidate_window_s``: the candidates within this time of an injected event are kept in the candidates table
+    (``injection_efficiency_array``; None: the template duration, as before).
     """
     from ..observations.photometry import good_time_lightcurve
     from ..simulation.kinematics import EARTH_SEMIMAJOR_AXIS_AU
@@ -1218,7 +1304,8 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
     rng = np.random.default_rng([seed, zlib.crc32(f"{night.name}/{obs.name}/{name}/{sf_mode}".encode())])
     trial_rows, cand_rows = injection_efficiency_array(
         lcs, methods, ch_patterns, bank_m, dur, cfg.velocity_mps(), fractions, obs.good_time, ccfg, rng,
-        list(radii), direction_enu=direction, corrected_full=corrected, matched=matched, array=array)
+        list(radii), direction_enu=direction, corrected_full=corrected, matched=matched, array=array,
+        candidate_window_s=candidate_window_s)
     return (pd.DataFrame([{**key, **r} for r in trial_rows]), pd.DataFrame([{**key, **r} for r in cand_rows]),
             pd.DataFrame(calib_rows))
 
@@ -1228,13 +1315,15 @@ def calibrate_run(night, obs, group: Sequence[NoiseProfile], cfg: MinSizeConfig,
 def timeslide_far(candidates_csv: str, log, method: str, nights=None, tolerance_s: Optional[float] = None,
                   snr_grid: Sequence[float] = tuple(np.arange(3.0, 12.01, 0.25)), n_shifts: int = 2000,
                   min_ntel: int = 2, seed: int = 0, curves: Optional[Mapping[str, RateCurve]] = None,
-                  include_excluded: bool = False) -> pd.DataFrame:
+                  include_excluded: bool = False, span_cut: bool = False) -> pd.DataFrame:
     """
     Coincidence false-alarm rate of the real candidate lists (``real_candidates.csv`` rows of ``method``)
     on the runs with >= ``min_ntel`` channels, measured with time slides
     (``coincidence.accidental_coincidence_rate``), against the zero-lag count and the independent-stream
     estimate ``coincidence_rate(curves, s, tolerance_s)``. The SNR of an event is its weakest member's, so
-    three-fold chance events (third order) are counted at their lowest SNR.
+    three-fold chance events (third order) are counted at their lowest SNR. ``span_cut``: the events must also have
+    all members within ``tolerance_s`` (``match_coincidences(max_pairwise_dt_s=tolerance_s)``), in the slides, the zero
+    lag and the analytic rate.
 
     Columns: snr, slide_count, slide_hours, slide_rate_per_hr, zero_lag_count, live_hours,
     zero_lag_rate_per_hr, analytic_rate_per_hr (nan without ``curves``).
@@ -1264,11 +1353,13 @@ def timeslide_far(candidates_csv: str, log, method: str, nights=None, tolerance_
                 [Candidate(time_s=r.time_s, snr=r.snr, chi2_reduced=r.chi2_reduced)
                  for r in sub[sub["channel"] == ch].itertuples()], 0.0, live) for ch in night.channels]
             acc = accidental_coincidence_rate(results, tol, live, n_shifts=n_shifts, min_shift_s=min_shift,
-                                              min_ntel=min_ntel, seed=seed, t_start_s=a)
+                                              min_ntel=min_ntel, seed=seed, t_start_s=a,
+                                              max_pairwise_dt_s=tol if span_cut else None)
             slide_snr.extend(acc.event_min_snr)
             slide_h += n_shifts * live / 3600.0
             zero_snr.extend(min(c.snr for c in e.members.values())
-                            for e in match_coincidences(results, tol, min_ntel=min_ntel))
+                            for e in match_coincidences(results, tol, min_ntel=min_ntel,
+                                                        max_pairwise_dt_s=tol if span_cut else None))
             live_h += live / 3600.0
     slide_snr, zero_snr = np.asarray(slide_snr, float), np.asarray(zero_snr, float)
     rows = []
@@ -1277,35 +1368,38 @@ def timeslide_far(candidates_csv: str, log, method: str, nights=None, tolerance_
         rows.append({"snr": float(snr), "slide_count": ns, "slide_hours": slide_h,
                      "slide_rate_per_hr": ns / slide_h if slide_h else np.nan, "zero_lag_count": nz,
                      "live_hours": live_h, "zero_lag_rate_per_hr": nz / live_h if live_h else np.nan,
-                     "analytic_rate_per_hr": coincidence_rate(curves, float(snr), tol, min_ntel) if curves else np.nan})
+                     "analytic_rate_per_hr": coincidence_rate(curves, float(snr), tol, min_ntel, span_cut) if curves else np.nan})
     return pd.DataFrame(rows)
 
 
 def thresholds_table(curves: Mapping[str, RateCurve], tolerance_s: float, fars: Sequence[float],
-                     far_check: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+                     far_check: Optional[pd.DataFrame] = None, floor: float = SNR_FLOOR,
+                     span_cut: bool = False) -> pd.DataFrame:
     """
     Per-telescope SNR thresholds for each false-alarm rate: every channel alone (``single_threshold``) and
     k of n (``coincidence_threshold``, common value), flagged when extrapolated beyond the measured tail.
     On the 2-of-n rows ``timeslide_threshold`` is the lowest SNR whose time-slide rate (``far_check``) is
     <= the FAR; ``timeslide_resolved`` says whether the slides could have seen one event at that rate.
+    ``floor`` is the lowest threshold returned (the SNR above which the search lists candidates; ``thr_at_floor``
+    is relative to it); ``span_cut``: see ``coincidence_rate``.
     """
     n = len(curves)
     rows = []
     for far in fars:
         for ch, curve in curves.items():
-            thr, ext = single_threshold(curve, far)
+            thr, ext = single_threshold(curve, far, floor)
             rows.append({"far_per_hr": far, "config": ch, "k": 1, "threshold": thr, "thr_extrapolated": ext,
-                         "thr_at_floor": bool(thr <= SNR_FLOOR + 1e-9),
+                         "thr_at_floor": bool(thr <= floor + 1e-9),
                          "timeslide_threshold": np.nan, "timeslide_resolved": np.nan})
         for k in range(2, n + 1):
-            thr, ext = coincidence_threshold(curves, tolerance_s, far, k)
+            thr, ext = coincidence_threshold(curves, tolerance_s, far, k, floor, span_cut)
             ts, resolved = np.nan, np.nan
             if k == 2 and far_check is not None and len(far_check):
                 ok = far_check[far_check["slide_rate_per_hr"] <= far]
                 ts = float(ok["snr"].min()) if len(ok) else np.nan
                 resolved = bool(far * float(far_check["slide_hours"].iloc[0]) >= 1.0)
             rows.append({"far_per_hr": far, "config": f"{k}of{n}", "k": k, "threshold": thr,
-                         "thr_extrapolated": ext, "thr_at_floor": bool(thr <= SNR_FLOOR + 1e-9),
+                         "thr_extrapolated": ext, "thr_at_floor": bool(thr <= floor + 1e-9),
                          "timeslide_threshold": ts, "timeslide_resolved": resolved})
     return pd.DataFrame(rows)
 
@@ -1344,7 +1438,7 @@ def _threshold_lookup(thresholds: pd.DataFrame):
 
 
 def measured_efficiency(trials: pd.DataFrame, cands: pd.DataFrame, thresholds: pd.DataFrame,
-                        tolerance_s: float) -> pd.DataFrame:
+                        tolerance_s: float, max_pairwise_dt_s: Optional[float] = None) -> pd.DataFrame:
     """
     Fraction of the injections detected, per run, correction, radius, configuration and false-alarm rate.
 
@@ -1352,7 +1446,8 @@ def measured_efficiency(trials: pd.DataFrame, cands: pd.DataFrame, thresholds: p
     threshold. k of n: ``coincidence.match_coincidences(min_ntel=k)`` of the candidates above the common
     threshold gives an event within ``tolerance_s`` of the injection time. Rows: the run keys, radius_m,
     config, far_per_hr, threshold, n, hits, eff, eff_err. ``thresholds`` may have a ``radius_m`` column (the matched
-    search: a threshold per template radius, see ``_threshold_lookup``).
+    search: a threshold per template radius, see ``_threshold_lookup``). ``max_pairwise_dt_s``: the span cut of
+    ``match_coincidences`` (None: none).
     """
     from .coincidence import TelescopeSearchResult, match_coincidences
     from .matched_filter import Candidate
@@ -1389,7 +1484,8 @@ def measured_efficiency(trials: pd.DataFrame, cands: pd.DataFrame, thresholds: p
                         res.append(TelescopeSearchResult(
                             ch, ch, [Candidate(time_s=float(t), snr=float(q), chi2_reduced=float(c))
                                      for t, q, c in zip(t_arr[m], snr_arr[m], chi_arr[m])], 0.0, 0.0))
-                    ok = any(abs(e.time_s - t0) <= tolerance_s for e in match_coincidences(res, tolerance_s, k))
+                    ok = any(abs(e.time_s - t0) <= tolerance_s
+                             for e in match_coincidences(res, tolerance_s, k, max_pairwise_dt_s))
                 kk = (*run, radius, config, far)
                 count[kk] = count.get(kk, 0) + 1
                 hits[kk] = hits.get(kk, 0) + int(ok)
@@ -1400,12 +1496,13 @@ def measured_efficiency(trials: pd.DataFrame, cands: pd.DataFrame, thresholds: p
 
 
 def efficiency_vs_threshold(trials: pd.DataFrame, cands: pd.DataFrame, s_grid: Sequence[float], k: int,
-                            tolerance_s: float) -> pd.DataFrame:
+                            tolerance_s: float, max_pairwise_dt_s: Optional[float] = None) -> pd.DataFrame:
     """
     Fraction of the injections detected by ``k`` of the channels at each common per-telescope threshold of ``s_grid``
     (the matching of ``measured_efficiency``: ``match_coincidences(min_ntel=k)`` of the candidates >= s, an event within
     ``tolerance_s`` of the injection time), per radius, pooled over runs. ``k == 1`` needs a candidate >= s in any
-    single channel. Rows: radius_m, threshold, n, hits, eff, eff_err. ``trials`` / ``cands`` are the tables of
+    single channel. ``max_pairwise_dt_s``: the span cut of ``match_coincidences`` (None: none).
+    Rows: radius_m, threshold, n, hits, eff, eff_err. ``trials`` / ``cands`` are the tables of
     ``calibrate_run`` (matched search: candidates carry the template ``radius_m`` of the injection).
     """
     from .coincidence import TelescopeSearchResult, match_coincidences
@@ -1442,7 +1539,8 @@ def efficiency_vs_threshold(trials: pd.DataFrame, cands: pd.DataFrame, s_grid: S
                     res.append(TelescopeSearchResult(
                         ch, ch, [Candidate(time_s=float(t), snr=float(q), chi2_reduced=float(c))
                                  for t, q, c in zip(t_arr[m], snr_arr[m], chi_arr[m])], 0.0, 0.0))
-                ok[i] = any(abs(e.time_s - t0) <= tolerance_s for e in match_coincidences(res, tolerance_s, k))
+                ok[i] = any(abs(e.time_s - t0) <= tolerance_s
+                            for e in match_coincidences(res, tolerance_s, k, max_pairwise_dt_s))
                 if not ok[i]:
                     break                                              # candidates only drop out as s rises
         by_radius[radius] = by_radius.get(radius, 0) + ok.astype(int)

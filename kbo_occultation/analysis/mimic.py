@@ -206,6 +206,22 @@ def _template_duration(templates) -> float:
     return float(t.max() - t.min())
 
 
+def matched_filter_trace(lc: LightCurve, template, template_duration_s: float,
+                         sigma_window_s: Optional[float] = None, sigma_method: str = "sliding",
+                         baseline_method: str = "median", *, baseline=None, sigma=None):
+    """
+    The ``MatchedFilterResult`` (SNR trace over the light curve) that ``search_lightcurve`` computes for one template:
+    ``template`` is a ``(time, intensity)`` pair. ``baseline`` / ``sigma`` (as ``compute_baseline_and_sigma`` returns
+    them) are computed here when not given.
+    """
+    if baseline is None or sigma is None:
+        baseline, sigma = compute_baseline_and_sigma(lc.time, lc.signal, template_duration_s, method=baseline_method)
+    tt, ti = template
+    return sliding_matched_filter_snr(lc.time, lc.signal, tt, ti, baseline=baseline, sigma=sigma,
+                                      normalization="empirical", sigma_window_s=sigma_window_s,
+                                      sigma_method=sigma_method)
+
+
 def search_lightcurve(lc: LightCurve, templates, snr_threshold: float,
                       template_duration_s: float, sigma_window_s: Optional[float] = None,
                       sigma_method: str = "sliding", baseline_method: str = "median",
@@ -215,6 +231,10 @@ def search_lightcurve(lc: LightCurve, templates, snr_threshold: float,
                       max_duration_ratio: Optional[float] = None):
     """
     Blind search of one (binned, corrected) light curve with every template.
+    Peaks of one template's SNR trace are kept at least ``template_duration_s`` apart (the event span, 0.8 s). The
+    reshaped templates of ``noise_removal.reshaped_templates`` are padded by +-1.5 s of filter ringing, and
+    ``find_candidates`` defaults to that padded span (3.8 s), which let a noise peak hide an event within 3.8 s of it
+    and capped the candidate rate; until 2026-12-17 the search used that default.
     Returns (rows, z, calib): candidate dicts (best template per time), the
     normalised residual used for the tail statistics, and the calibration of
     the SNR trace itself (std and MAD-sigma, averaged over templates; both
@@ -237,9 +257,8 @@ def search_lightcurve(lc: LightCurve, templates, snr_threshold: float,
     stds, mads = [], []
     peak = {"peak_snr": np.nan, "peak_time": np.nan, "peak_radius_m": np.nan}
     for radius, (tt, ti) in templates.items():
-        mf = sliding_matched_filter_snr(lc.time, lc.signal, tt, ti, baseline=baseline, sigma=sigma,
-                                        normalization="empirical", sigma_window_s=sigma_window_s,
-                                        sigma_method=sigma_method)
+        mf = matched_filter_trace(lc, (tt, ti), template_duration_s, sigma_window_s, sigma_method, baseline_method,
+                                  baseline=baseline, sigma=sigma)
         stds.append(float(np.std(mf.snr)))
         mads.append(float(1.4826 * np.median(np.abs(mf.snr - np.median(mf.snr)))))
         if peak_near is not None:
@@ -251,7 +270,7 @@ def search_lightcurve(lc: LightCurve, templates, snr_threshold: float,
                             "peak_radius_m": float(radius)}
         peak_amp = float(np.max(np.abs(mf.template_delta)))
         cands = find_candidates(mf, snr_threshold=snr_threshold, chi2_weighting="empirical",
-                                max_chi2_reduced=max_chi2_reduced)
+                                max_chi2_reduced=max_chi2_reduced, min_separation_s=template_duration_s)
         ratios = None
         if duration_stretch is not None and cands:
             ratios = duration_ratios(lc.time, lc.signal, tt, ti, [c.time_s for c in cands], [c.snr for c in cands],

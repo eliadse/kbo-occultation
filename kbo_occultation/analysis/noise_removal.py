@@ -349,7 +349,8 @@ def injection_efficiency_array(lcs_full: Dict[str, LightCurve], methods: Dict[st
                                direction_enu: Optional[np.ndarray] = None,
                                corrected_full: Optional[Dict[str, LightCurve]] = None,
                                array: ArrayConfig = ORM_ARRAY, matched: bool = False,
-                               max_chi2_reduced: Optional[float] = None) -> Tuple[List[dict], List[dict]]:
+                               max_chi2_reduced: Optional[float] = None,
+                               candidate_window_s: Optional[float] = None) -> Tuple[List[dict], List[dict]]:
     """
     Star-only injections of the same event into every channel of one run, searched as the real
     data are (``real_candidates``: corrected, good-time cropped, binned, blind search with the
@@ -367,6 +368,8 @@ def injection_efficiency_array(lcs_full: Dict[str, LightCurve], methods: Dict[st
     ``star_fractions``: {channel: float}, one float for every channel, or a callable
     ``(channel, t0) -> float`` (a star fraction that follows the run, e.g. ``LocalStarFraction``).
     ``max_chi2_reduced``: shape veto inside the search (``search_lightcurve``); None keeps every candidate.
+    ``candidate_window_s``: the candidates table keeps those within this time of the event (default: the
+    template duration, at least 2 bins).
 
     Returns ``(trials, candidates)`` row lists. trials: one row per (trial, channel, radius) with
     t0_s, offset_s, star_fraction, peak_snr / peak_dt_s (largest SNR of the bank within
@@ -385,7 +388,7 @@ def injection_efficiency_array(lcs_full: Dict[str, LightCurve], methods: Dict[st
         return [], []
     t0s = rng.uniform(t_lo + margin, t_hi - margin, cfg.n_trials)
     bin_n = cfg.mimic.bin_samples
-    tol = max(dur, 2.0 * bin_n * lcs_full[channels[0]].dt)
+    tol = max(dur, 2.0 * bin_n * lcs_full[channels[0]].dt) if candidate_window_s is None else candidate_window_s
     if callable(star_fractions):
         sf_of = star_fractions
     elif isinstance(star_fractions, dict):
