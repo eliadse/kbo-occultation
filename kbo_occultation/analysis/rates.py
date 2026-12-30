@@ -37,6 +37,7 @@ from .upper_limits import effective_shadow_width_m
 # Q_1 was 3.2e7 here and in Víctor's notebook / kbo_occultation_rates: BWK09 prints 3.2e8.
 Q_1 = 3.2e8        # normalisation of the cumulative surface density [deg^-2]
 Q_L = 4.8          # large-object power-law slope
+D_BREAK = 90 * u.km  # break diameter: radius 45 km (Fuentes, George & Holman 2009)
 
 
 def _as_quantity(value, unit, name):
@@ -129,7 +130,7 @@ def surface_density(diameter_break, diameter, q_s):
     Parameters
     ----------
     diameter_break : Quantity [length]
-        Break diameter D_k (80 km here; BWK09's Fig. 4 uses 50 km).
+        Break diameter D_k (``D_BREAK`` = 90 km here; BWK09's Fig. 4 uses 50 km).
     diameter : Quantity [length]
         Diameter(s) at which to evaluate the density (D_0 in the notebook).
     q_s : float
@@ -226,7 +227,7 @@ def effective_shadow_width(wavelength, distance, kbo_radius, star_radius):
     return width_m * u.m
 
 
-def observing_time_per_size(radii_m, width_m, velocity, distance, diameter_break=80 * u.km, q_s=4.0):
+def observing_time_per_size(radii_m, width_m, velocity, distance, diameter_break=D_BREAK, q_s=4.0):
     """
     Observing time per expected *detected* event for objects of one size, as in the "observing time vs KBO
     size" plot: 1 / event_rate(W(R), v, Sigma(> 2R), d) with the detection width W(R) in place of the
@@ -244,7 +245,7 @@ def observing_time_per_size(radii_m, width_m, velocity, distance, diameter_break
         return (1.0 / event_rate(width, velocity, sigma, distance)).to(u.s)
 
 
-def detected_event_rate(radii_m, width_m, velocity, distance, diameter_break=80 * u.km, q_s=4.0,
+def detected_event_rate(radii_m, width_m, velocity, distance, diameter_break=D_BREAK, q_s=4.0,
                         extrapolate=True, n_grid=400):
     """
     Rate of detected occultations of one star, integrated over the size distribution:

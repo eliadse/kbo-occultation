@@ -55,7 +55,7 @@ ap.add_argument("--focus", nargs="+", type=float, default=[1.0, 2.0], help="LST-
 ap.add_argument("--excess-scalings", nargs="+", default=["star", "total"])
 ap.add_argument("--width-mags", nargs="+", type=float, default=[7.0, 8.0, 9.0], help="magnitudes of the b-averaged widths")
 ap.add_argument("--no-b-average", action="store_true", help="skip the impact-parameter averaging (slow step)")
-ap.add_argument("--d-break-km", type=float, default=80.0)
+ap.add_argument("--d-break-km", type=float, default=rates.D_BREAK.to_value(u.km))
 ap.add_argument("--q-s", type=float, default=4.0, help="small-object slope of the size distribution")
 ap.add_argument("--catalogue", default=None, help="CSV of target stars")
 ap.add_argument("--columns", default=None, help="catalogue column map: name=Name,mag_B=Bmag,angular_radius_mas=...")

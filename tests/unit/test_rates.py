@@ -12,9 +12,9 @@ D = (39 * u.au).to(u.m)
 def test_observing_time_per_size_is_the_inverse_of_event_rate():
     r = np.array([100.0, 300.0])
     w = np.array([3000.0, 3200.0])
-    t = rates.observing_time_per_size(r, w, V, D, 80 * u.km, 4.0)
+    t = rates.observing_time_per_size(r, w, V, D, 90 * u.km, 4.0)
     for ri, wi, ti in zip(r, w, t):
-        mu = rates.event_rate(wi * u.m, V, rates.surface_density(80 * u.km, 2 * ri * u.m, 4.0), D)
+        mu = rates.event_rate(wi * u.m, V, rates.surface_density(90 * u.km, 2 * ri * u.m, 4.0), D)
         assert ti.to(u.s).value == pytest.approx((1 / mu).to(u.s).value, rel=1e-12)
     assert np.isinf(rates.observing_time_per_size([100.0], [0.0], V, D).value[0])
 
@@ -22,9 +22,9 @@ def test_observing_time_per_size_is_the_inverse_of_event_rate():
 def test_detected_event_rate_of_a_constant_width_is_the_cumulative_density():
     r = np.geomspace(20.0, 1000.0, 30)
     w = np.full_like(r, 3000.0)
-    mu = rates.detected_event_rate(r, w, V, D, 80 * u.km, 4.0, extrapolate=False)
-    sigma = (rates.surface_density(80 * u.km, 2 * r[0] * u.m, 4.0)
-             - rates.surface_density(80 * u.km, 2 * r[-1] * u.m, 4.0))
+    mu = rates.detected_event_rate(r, w, V, D, 90 * u.km, 4.0, extrapolate=False)
+    sigma = (rates.surface_density(90 * u.km, 2 * r[0] * u.m, 4.0)
+             - rates.surface_density(90 * u.km, 2 * r[-1] * u.m, 4.0))
     assert mu.to(1 / u.s).value == pytest.approx(rates.event_rate(3000 * u.m, V, sigma, D).to(1 / u.s).value, rel=1e-3)
 
 
